@@ -1,4 +1,4 @@
-import { readBoundedJson, unsafeResearchText } from "@/lib/rnd/bounded-json";
+import { readBoundedJson, unsafeResearchText } from "./bounded-json.js";
 const DEFAULT_BANK_ID = "draftmyhair-rnd";
 const REQUEST_TIMEOUT_MS = 5_000;
 
@@ -16,9 +16,15 @@ function config() {
   const apiKey = process.env.HINDSIGHT_API_KEY?.trim() || "";
   const bankId = process.env.HINDSIGHT_RND_BANK?.trim() || DEFAULT_BANK_ID;
   if (!baseUrl) return null;
+  try {
+    const url = new URL(baseUrl);
+    if (url.protocol !== "http:" || url.hostname !== "127.0.0.1" || url.port !== "8888" ||
+        url.pathname !== "/" || url.username || url.password || url.search || url.hash || url.origin !== baseUrl) return null;
+  } catch {
+    return null;
+  }
   return { baseUrl, apiKey, bankId };
-}
-export function hindsightEnabled() { return Boolean(config()?.apiKey); }
+}export function hindsightEnabled() { return Boolean(config()?.apiKey); }
 export function hindsightConfigurationStatus(): HindsightRecallStatus {
   const current = config();
   if (!current) return "disabled";
@@ -106,17 +112,32 @@ export async function retainRndOutcome(input: {
   finalVerification?: { verdict?: string | null; overall?: number | null; identity?: number | null; styleAccuracy?: number | null; rootIntegration?: number | null; lightingConsistency?: number | null; hairOnly?: string | null; artifacts?: string | null } | null;
   imageIntegrity?: { canvasMatch?: boolean | null; faceTexturePreservationPass?: boolean | null } | null;
   failureCode?: string | null; failureMessage?: string | null;
+  promptOptimization?: {
+    provider?: string; modelAlias?: string; modelSha256?: string; sourcePromptHash?: string;
+    promptHash?: string; evidenceIds?: string[]; latencyMs?: number; promptTokens?: number | null;
+    completionTokens?: number | null; revisionNote?: string;
+  } | null;
 }): Promise<HindsightRetainResult> {
   const current = config();
   if (!current) return { status: "disabled", httpStatus: null, operationId: null, documentId: null };
   if (!current.apiKey) return { status: "missing_api_key", httpStatus: null, operationId: null, documentId: null };
-  const marker = "# REQUESTED HAIRSTYLE";
-  const styleStart = input.prompt.lastIndexOf(marker);
-  const styleEvidence = styleStart >= 0 ? input.prompt.slice(styleStart + marker.length).trim().slice(0, 3000) : "Not retained: no isolated style block.";
+  const requestedMarker = "# REQUESTED HAIRSTYLE";
+  const requestedStart = input.prompt.lastIndexOf(requestedMarker);
+  const masterStyleMatch = /\r?\nSTYLE\r?\n[^\r\n]{10,}\r?\n\r?\n/.exec(input.prompt);
+  const masterStyleStart = masterStyleMatch?.index ?? -1;
+  const styleStart = requestedStart >= 0 ? requestedStart + requestedMarker.length
+    : masterStyleStart >= 0 ? masterStyleStart + (masterStyleMatch?.[0].length ?? 0) : -1;
+  const refinementStartInStyle = styleStart >= 0 ? input.prompt.indexOf("# TARGETED REFINEMENT", styleStart) : -1;
+  const styleEvidence = styleStart >= 0
+    ? input.prompt.slice(styleStart, refinementStartInStyle >= 0 ? refinementStartInStyle : undefined).trim().slice(0, 3000)
+    : "Not retained: no isolated style block.";
+  const refinementMarker = "# TARGETED REFINEMENT";
+  const refinementStart = input.prompt.lastIndexOf(refinementMarker);
+  const appliedRefinement = refinementStart >= 0 ? input.prompt.slice(refinementStart + refinementMarker.length).trim().split(/\r?\n\s*\r?\n/).filter(Boolean).at(-1)?.slice(0, 1000) ?? "" : "";
   const safe = (value: string | null | undefined, limit: number) => value && !unsafeResearchText(value) ? value.slice(0, limit) : "omitted";
   if ([input.jobId, input.attemptId, input.targetKey, input.hairstyleId ?? ""].some(unsafeResearchText)) return { status: "invalid_response", httpStatus: null, operationId: null, documentId: null };
   const encodedBank = encodeURIComponent(current.bankId);
-  const content = [
+  let content = [
     `DMH R&D outcome for target ${input.targetKey}.`, `Hairstyle: ${input.hairstyleId ?? "unknown"}.`,
     `Attempt: ${input.attemptNumber}; verdict: ${input.verdict}.`,
     `Scores: overall=${input.overallScore ?? "n/a"}, identity=${input.identityScore ?? "n/a"}, style=${input.styleAccuracy ?? "n/a"}, rootIntegration=${input.rootIntegration ?? "n/a"}, lighting=${input.lightingConsistency ?? "n/a"}.`,
@@ -128,13 +149,19 @@ export async function retainRndOutcome(input: {
     input.failureCode ? `Failure code: ${safe(input.failureCode, 100)}.` : "",
     "This is historical R&D evidence. It must not be treated as an authoritative production prompt.",
   ].filter(Boolean).join("\n");
+  if (appliedRefinement) content += "\nFinal prompt correction used for this attempt: " + safe(appliedRefinement, 1000) + ".";
+  if (input.promptOptimization) content += "\nLocal prompt optimizer: provider=" + (input.promptOptimization.provider ?? "n/a") +
+    ", model=" + (input.promptOptimization.modelAlias ?? "n/a") +
+    ", modelSha256=" + (input.promptOptimization.modelSha256 ?? "n/a") +
+    ", evidenceIds=" + (input.promptOptimization.evidenceIds ?? []).join(",") +
+    ", revisionNote=" + safe(input.promptOptimization.revisionNote, 300) + ".";
   const documentId = `rnd/${input.jobId}/attempt/${input.attemptNumber}`;
   const result = await requestJson<{ success?: boolean; items_count?: number; operation_id?: string; operation_ids?: string[]; status?: string }>(`${current.baseUrl}/v1/default/banks/${encodedBank}/memories`, {
-    method: "POST", body: JSON.stringify({ async: true, items: [{ content, document_id: documentId,
+    method: "POST", body: JSON.stringify({ async: false, items: [{ content, document_id: documentId,
       context: "Draft My Hair R&D experiment outcome", metadata: { jobId: input.jobId, attemptId: input.attemptId,
         attemptNumber: String(input.attemptNumber), targetKey: input.targetKey, hairstyleId: input.hairstyleId ?? "", verdict: input.verdict },
       tags: ["dmh-rnd", `hairstyle:${input.hairstyleId ?? "unknown"}`, `target:${input.targetKey}`] }] }),
-  });
+  }, 180_000);
   if (result.failed) return { status: "request_failed", httpStatus: result.status, operationId: null, documentId };
   if (!result.data || result.data.success === false) return { status: "invalid_response", httpStatus: result.status, operationId: null, documentId };
   const operationId = typeof result.data.operation_id === "string" ? result.data.operation_id :
@@ -171,5 +198,5 @@ export function formatRndPlanningEvidence(history: RndHindsightEvidence[]) {
 export async function recallRndPlanningEvidence(input: { objective: string; targetKey: string; hairstyleId?: string | null; defect?: string }) {
   const parts = [input.objective.slice(0,800), input.hairstyleId?.slice(0,128) ?? "", input.defect?.slice(0,800) ?? "", `target context: ${input.targetKey.slice(0,128)}`];
   if (parts.some(unsafeResearchText)) return [];
-  return recallRndHistory("Draft My Hair historical hairstyle R&D evidence. Prioritize the same hairstyle, comparable visual defects, identity preservation, hair-only integrity, root integration, successful and failed targeted refinements. " + parts.join(" | "));
+  return (await recallRndHistoryDetailed("Draft My Hair historical hairstyle R&D evidence. Prioritize the same hairstyle, comparable visual defects, identity preservation, hair-only integrity, root integration, successful and failed targeted refinements. " + parts.join(" | "), { targetKey: input.targetKey, hairstyleId: input.hairstyleId })).evidence;
 }

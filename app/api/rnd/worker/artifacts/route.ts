@@ -6,6 +6,7 @@ import { readPriorRndArtifactChecksums } from "@/lib/rnd/artifact-checksums";
 import { requireRndBlobToken } from "@/lib/rnd/blob-storage";
 import { requireRndWorker } from "@/lib/rnd/worker-auth";
 import { fenceRndReportLease, hasValidRndLeaseExpiry, parseRndClaimGeneration } from "@/lib/rnd/report-lease-fence";
+import { checkRndWorkerJobScope } from "@/lib/rnd/worker-job-scope";
 
 export const runtime = "nodejs";
 const MAX_ARTIFACT_BYTES = 15 * 1024 * 1024;
@@ -26,6 +27,8 @@ export async function POST(request: Request) {
       !claimGeneration || !(file instanceof File)) {
     return NextResponse.json({ error: "workerId, jobId, attemptNumber, claimGeneration and file are required" }, { status: 400 });
   }
+  const scope = checkRndWorkerJobScope(jobId);
+  if (!scope.ok) return NextResponse.json({ code: scope.code }, { status: scope.status });
   if (!file.type.startsWith("image/")) return NextResponse.json({ error: "Artifact must be an image" }, { status: 415 });
   if (file.size <= 0 || file.size > MAX_ARTIFACT_BYTES) return NextResponse.json({ error: "Artifact size is outside the allowed range" }, { status: 413 });
 
@@ -91,4 +94,74 @@ export async function POST(request: Request) {
     if ("code" in result) return NextResponse.json({ code: result.code }, { status: 409 });
   }
   return NextResponse.json({ ok: true, asset: result.asset, artifactId: result.asset.id, idempotent: result.reused });
+}
+
+
+export async function GET(request: Request) {
+  const authResponse = requireRndWorker(request.headers.get("authorization"));
+  if (authResponse) return authResponse;
+
+  const url = new URL(request.url);
+  const workerId = request.headers.get("x-rnd-worker-id")?.trim() || "";
+  const jobId = url.searchParams.get("jobId") || "";
+  const assetId = url.searchParams.get("artifactId") || "";
+  const attemptNumber = Number(url.searchParams.get("attemptNumber"));
+  const claimGeneration = parseRndClaimGeneration(url.searchParams.get("claimGeneration"));
+  if (!workerId || !jobId || !assetId || !Number.isInteger(attemptNumber) || attemptNumber < 1 || !claimGeneration) {
+    return NextResponse.json({ error: "workerId, jobId, artifactId, attemptNumber and claimGeneration are required" }, { status: 400 });
+  }
+  const scope = checkRndWorkerJobScope(jobId);
+  if (!scope.ok) return NextResponse.json({ code: scope.code }, { status: scope.status });
+
+  const job = await prisma.rnDJob.findUnique({
+    where: { id: jobId },
+    select: { status: true, leaseOwner: true, leaseExpiresAt: true, startedAt: true, attemptCount: true },
+  });
+  if (!job) return NextResponse.json({ error: "Job not found" }, { status: 404 });
+  if (job.status !== "PROCESSING" || job.leaseOwner !== workerId ||
+      !hasValidRndLeaseExpiry(job.leaseExpiresAt, new Date()) ||
+      job.startedAt?.getTime() !== claimGeneration.getTime() ||
+      job.attemptCount !== attemptNumber - 1) {
+    return NextResponse.json({ error: "Job lease or claim generation is no longer valid" }, { status: 409 });
+  }
+
+  const attempt = await prisma.rnDAttempt.findUnique({
+    where: { jobId_attemptNumber: { jobId, attemptNumber } },
+    select: {
+      artifactId: true,
+      generationCompletedAt: true,
+      artifact: { select: { id: true, kind: true, storageKey: true, blobUrl: true, mimeType: true, checksum: true, fileSize: true } },
+    },
+  });
+  const artifact = attempt?.artifact;
+  if (!artifact || attempt?.artifactId !== assetId || artifact.id !== assetId || !attempt.generationCompletedAt ||
+      artifact.kind !== "GENERATED" || !artifact.storageKey.startsWith(`rnd/attempts/${jobId}/${attemptNumber}-`) ||
+      !artifact.blobUrl || !artifact.mimeType || !/^[a-f0-9]{64}$/.test(artifact.checksum ?? "") ||
+      !Number.isInteger(artifact.fileSize) || artifact.fileSize <= 0 || artifact.fileSize > MAX_ARTIFACT_BYTES) {
+    return NextResponse.json({ error: "Artifact is not a verified generated asset for this job and attempt" }, { status: 409 });
+  }
+
+  const token = requireRndBlobToken();
+  if (!token) return NextResponse.json({ error: "R&D artifact storage is not configured" }, { status: 503 });
+  const response = await fetch(artifact.blobUrl, {
+    redirect: "error",
+    headers: { Authorization: "Bearer " + token },
+    cache: "no-store",
+    signal: AbortSignal.timeout(30_000),
+  });
+  if (!response.ok) return NextResponse.json({ error: "Private R&D artifact could not be retrieved" }, { status: 502 });
+  const buffer = Buffer.from(await response.arrayBuffer());
+  const checksum = createHash("sha256").update(buffer).digest("hex");
+  if (buffer.length !== artifact.fileSize || checksum !== artifact.checksum) {
+    return NextResponse.json({ error: "Private R&D artifact integrity verification failed" }, { status: 502 });
+  }
+  return new Response(buffer, {
+    status: 200,
+    headers: {
+      "content-type": artifact.mimeType,
+      "content-length": String(buffer.length),
+      "cache-control": "no-store, private",
+      "x-rnd-sha256": checksum,
+    },
+  });
 }

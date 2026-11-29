@@ -4,7 +4,7 @@ import { put } from "@vercel/blob";
 import { prisma } from "@/lib/prisma";
 import { requireRndProducer } from "@/lib/rnd/producer-auth";
 import { requireRndBlobToken } from "@/lib/rnd/blob-storage";
-import { configuredGenerationBudget } from "@/lib/rnd/retry-policy";
+import { configuredProducerGenerationBudget } from "@/lib/rnd/retry-policy";
 import { generateAutonomousPrompt } from "@/lib/rnd/autonomous-prompt";
 
 export const runtime = "nodejs";
@@ -29,7 +29,7 @@ export async function POST(request: Request) {
   if (!createdByUserId) return NextResponse.json({ error: "R&D producer identity is not configured." }, { status: 503 });
   let budget: number;
   let blobToken: string;
-  try { budget = configuredGenerationBudget(); blobToken = requireRndBlobToken(); }
+  try { budget = configuredProducerGenerationBudget(); blobToken = requireRndBlobToken(); }
   catch { return NextResponse.json({ error: "R&D isolated storage or budget is not configured safely." }, { status: 503 }); }
 
   const buffer = Buffer.from(await image.arrayBuffer());
@@ -85,7 +85,7 @@ export async function POST(request: Request) {
         promptVersionNumber: 1,
         currentPrompt: built.prompt,
         maxGenerationAttempts: budget,
-        planningDiagnostics: built.diagnostics.planning,
+        planningDiagnostics: built.diagnostics,
         queuedAt: new Date(),
       },
     });

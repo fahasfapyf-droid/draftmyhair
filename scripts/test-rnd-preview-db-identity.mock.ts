@@ -9,7 +9,7 @@ function previewEnv(overrides: Record<string, string> = {}) {
   return {
     VERCEL_ENV: "preview",
     VERCEL_URL: "draftmyhair-fixture123-draftmyhair.vercel.app",
-    VERCEL_GIT_COMMIT_REF: "rnd/agent-learning-deerflow-v1",
+    VERCEL_GIT_COMMIT_REF: "rnd/fresh-batch-preview-deploy",
     RND_DATABASE_EXPECTED_PROJECT_ID: "flat-block-22639366",
     RND_DATABASE_EXPECTED_BRANCH_ID: "br-summer-forest-b8qqkw44",
     RND_DATABASE_EXPECTED_ENDPOINT_HOST: expectedHost,

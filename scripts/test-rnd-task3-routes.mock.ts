@@ -30,6 +30,7 @@ async function handler(filename: string, modules: Record<string, unknown>): Prom
     if (name === "@/lib/rnd/admin-auth") return { lockActiveAdmin: async () => true };
     if (name === "@/lib/rnd/calibration-evidence") return { lockCalibration: async () => undefined };
     if (name === "@/lib/rnd/artifact-checksums") return { readPriorRndArtifactChecksums };
+    if (name === "@/lib/rnd/worker-job-scope") return { checkRndWorkerJobScope: () => ({ ok: true }), resolveRndWorkerJobScope: () => ({ kind: "unrestricted" }), rndWorkerJobScopeWhere: () => ({}) };
     if (name.startsWith("@/")) return {};
     return nativeRequire(name);
   };

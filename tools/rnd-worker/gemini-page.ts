@@ -143,10 +143,11 @@ export class GeminiModelSelectionError extends Error {
 }
 
 async function openGeminiModePicker(page: Page) {
-  // Reuse the historical mode-picker button and semantic option roles.
+  // The currently approved Gemini Web model is 4 Neon (Deeper analysis).
+  // Match the exact model label, not a generic "Pro" substring or menu description.
   const picker = page.getByRole("button", { name: /^open mode picker\b/i }).or(
     page.locator('button[aria-label^="Open mode picker" i], [role="button"][aria-label^="Open mode picker" i]'),
-  ).or(page.getByRole("button", { name: "Pro", exact: true })).filter({ visible: true });
+  ).or(page.getByRole("button", { name: /^Neon$/i })).filter({ visible: true });
   try {
     await picker.click({ timeout: 10_000 });
   } catch {
@@ -154,11 +155,12 @@ async function openGeminiModePicker(page: Page) {
   }
 
   const options = page.locator('[role="menuitem"], [role="menuitemradio"], [role="option"]').filter({ visible: true });
-  const exactName = /^4 Neon$/;
+  const exactName = /\b4 Neon(?:\s+New)?$/;
   const named = page.getByRole("menuitem", { name: exactName })
     .or(page.getByRole("menuitemradio", { name: exactName }))
     .or(page.getByRole("option", { name: exactName }));
-  // Some historical GEM-MENU-ITEM rows include a description in their accessible name.
+  // Gemini currently adds a description ("Deeper analysis") and a "New" label
+  // around the exact visible "4 Neon" model text.
   const exactLabel = options.filter({ has: page.getByText("4 Neon", { exact: true }) });
   const option = options.and(named.or(exactLabel));
   try {
@@ -205,7 +207,7 @@ export async function selectGemini4Neon(page: Page) {
     throw new GeminiModelSelectionError("Could not select the exact Gemini 4 Neon option.");
   }
   // Clicking the option can close or rerender the menu. Reopen and obtain
-  // fresh locators so the original click or a generic Pro label is never proof.
+  // fresh locators so the original click or a generic model label is never proof.
   try {
     await controls.option.waitFor({ state: "hidden", timeout: 1_000 });
   } catch {
@@ -436,6 +438,7 @@ async function inspectTurn(page: Page, turn?: Pick<VerifiedGeminiTurn, "user" | 
     return {
       pathname: location.pathname,
       prompt: promptContent.textContent ?? "",
+      responseText: responseText ?? "",
       started,
       complete: !busy && Boolean(hasText || image),
       image: image && src &&
@@ -486,6 +489,9 @@ export async function submitPrompt(page: Page, prompt: string, freshPath: string
         const turn = { path: current.pathname, user, assistant };
         const verified = await inspectTurn(page, turn);
         if (verified?.pathname === turn.path && verified.started && verified.complete && renderedPrompt(verified.prompt) === renderedPrompt(prompt)) {
+          if (!verified.image && isGeminiQuotaRejectionText(verified.responseText)) {
+            throw new GeminiProfileExhaustedError();
+          }
           console.log("Gemini prompt and assistant turn verified", {
             conversation: turn.path, userTurn: 1, assistantTurnOrdinal: 1,
             responseKind: verified.image ? "image" : "text", responseWaitMs: Date.now() - responseWaitStartedAt,
@@ -494,11 +500,10 @@ export async function submitPrompt(page: Page, prompt: string, freshPath: string
         }
         await Promise.all([user.dispose(), assistant.dispose()]);
       }
-      if (await detectGeminiProfileExhaustion(page)) throw new Error(GEMINI_QUOTA_ERROR);
       if (Date.now() < deadline) await page.waitForTimeout(150);
     } while (Date.now() < deadline);
   } catch (error) {
-    if (error instanceof Error && error.message === GEMINI_QUOTA_ERROR) throw error;
+    if (error instanceof GeminiProfileExhaustedError) throw error;
     verification = page.isClosed() ? "BROWSER_CLOSED" : "DOM_INSPECTION_FAILED";
   }
   if (responseWaitStartedAt) console.error("Gemini assistant response verification timed out", {
@@ -509,29 +514,36 @@ export async function submitPrompt(page: Page, prompt: string, freshPath: string
 
 const GEMINI_QUOTA_MESSAGE = "I can create more images as soon as your limit resets. Check your usage in Settings.";
 
-async function detectGeminiProfileExhaustion(page: Page): Promise<boolean> {
-  const bodyText = await page.locator("body").innerText().catch(() => "");
-  const normalized = bodyText.replace(/\s+/g, " ").trim().toLowerCase();
+export function isGeminiQuotaRejectionText(text: string): boolean {
+  const normalized = text.replace(/\s+/g, " ").trim().toLowerCase();
+  if (!normalized) return false;
   if (normalized.includes(GEMINI_QUOTA_MESSAGE.toLowerCase())) return true;
-  return /(?:usage limit|limit reached|too many requests|rate limit|resource exhausted|quota exceeded)/i.test(normalized);
+  return /(?:you(?:'ve| have) reached (?:your )?(?:image generation|image creation) (?:usage )?limit|(?:image generation|image creation) (?:usage )?limit (?:has been )?reached|you can create more images after your limit resets)/i.test(normalized);
 }
 
-const GEMINI_QUOTA_ERROR = "GEMINI_PROFILE_EXHAUSTED: Gemini image-generation quota is exhausted for the active profile.";
+export class GeminiProfileExhaustedError extends Error {
+  constructor() {
+    super("GEMINI_PROFILE_EXHAUSTED: Gemini explicitly rejected the current image-generation turn because this account's usage limit was reached; no image was returned.");
+    this.name = "GeminiProfileExhaustedError";
+  }
+}
 
 export async function waitForGeneratedImage(page: Page, turn: VerifiedGeminiTurn, timeout = 300_000): Promise<GeminiImage> {
   const deadline = Date.now() + timeout;
   try {
     do {
-      if (await detectGeminiProfileExhaustion(page)) throw new Error(GEMINI_QUOTA_ERROR);
       const current = await inspectTurn(page, turn);
       if (current?.pathname !== turn.path || geminiPath(page.url()) !== turn.path) {
         throw new GeminiConversationError("Gemini current assistant turn changed during capture.");
+      }
+      if (current.complete && !current.image && isGeminiQuotaRejectionText(current.responseText)) {
+        throw new GeminiProfileExhaustedError();
       }
       if (current.image) return current.image;
       if (Date.now() < deadline) await page.waitForTimeout(250);
     } while (Date.now() < deadline);
   } catch (error) {
-    if (error instanceof GeminiConversationError || error instanceof Error && error.message === GEMINI_QUOTA_ERROR) throw error;
+    if (error instanceof GeminiConversationError || error instanceof GeminiProfileExhaustedError) throw error;
     throw new GeminiConversationError("Gemini current assistant turn could not be inspected.");
   }
   throw new GeminiConversationError("Timed out waiting for a verified image in the current Gemini assistant turn.");

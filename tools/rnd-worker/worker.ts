@@ -1,12 +1,24 @@
 import { chromium, type BrowserContext, type Page } from "playwright";
-import { assertReady, captureGeneratedImage, freshChat, GeminiConversationError, GeminiModelSelectionError, monitorGeminiPage, openImageGenerationMode, openGemini, prepareGeminiSubmission, selectGemini4Neon, submitPrompt, uploadReference, verifyGemini4Neon, waitForGeneratedImage } from "./gemini-page.js";
+import { extractTargetedRefinement, optimizePromptRefinement, type PromptOptimizationMetadata } from "./local-gemma-optimizer.js";
+import { ensureLocalGemmaRuntime, ensureLocalHindsightRuntime, ensureLocalQwenRuntime } from "./local-model-runtime.js";
+import { withLocalHindsightRuntime } from "./model-runtime-coordinator.js";
+import { LocalRndQaError, runLocalRndFinalVerification, runLocalRndQa } from "./local-qa.js";
+import { assertReady, captureGeneratedImage, freshChat, GeminiConversationError, GeminiModelSelectionError, GeminiProfileExhaustedError, monitorGeminiPage, openImageGenerationMode, openGemini, prepareGeminiSubmission, selectGemini4Neon, submitPrompt, uploadReference, verifyGemini4Neon, waitForGeneratedImage } from "./gemini-page.js";
 import { createHash, randomUUID } from "node:crypto";
+import {
+  initializeLocalHindsight,
+  inspectRndOutcome,
+  recallRndHistoryDetailed,
+  retainRndOutcome,
+  verifyLocalHindsight,
+} from "./local-hindsight.js";
 import { mkdir, readFile, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { classifyProfileError, getGeminiProfileStatusSnapshot, markGenerationStarted, markProfileExhausted, markProfileRestricted, selectGeminiProfile, type GeminiProfile } from "./profile-manager.js";
 
 import { RND_WORKER_PROTOCOL_VERSION, verifyRndWorkerHello } from "../../lib/rnd/worker-protocol.js";
+import { writeGeminiCaptureProvenance } from "../../lib/rnd/kaggle-export.js";
 
 const API_BASE = process.env.RND_API_BASE_URL?.trim().replace(/\/$/, "");
 if (!API_BASE) throw new Error("RND_API_BASE_URL must explicitly select the approved isolated Protocol 2 deployment.");
@@ -30,19 +42,7 @@ const LEASE_HEARTBEAT_MS = 40_000;
 const GENERATION_TIMEOUT_MS = 300_000;
 const STATUS_HEARTBEAT_MS = 15_000;
 const RUN_ONCE = /^(1|true|yes)$/i.test(process.env.RND_WORKER_ONCE ?? "");
-const ISOLATED_JOB_ID_RAW = process.env.RND_WORKER_ISOLATED_JOB_ID;
-const ISOLATED_JOB_ID = ISOLATED_JOB_ID_RAW === undefined ? null : ISOLATED_JOB_ID_RAW.trim();
-if (ISOLATED_JOB_ID_RAW !== undefined &&
-    (!ISOLATED_JOB_ID || ISOLATED_JOB_ID.length > 191 || !/^[A-Za-z0-9][A-Za-z0-9._:-]*$/.test(ISOLATED_JOB_ID))) {
-  throw new Error("RND_WORKER_ISOLATED_JOB_ID must be a valid, exact job ID when configured.");
-}
-if (RUN_ONCE && !ISOLATED_JOB_ID) {
-  throw new Error("RND_WORKER_ISOLATED_JOB_ID is required when RND_WORKER_ONCE=1; refusing an unrestricted one-shot claim.");
-}
-if (!RUN_ONCE && ISOLATED_JOB_ID) {
-  throw new Error("RND_WORKER_ISOLATED_JOB_ID may only be used with RND_WORKER_ONCE=1.");
-}
-const WORKER_VERSION = process.env.RND_WORKER_VERSION ?? "local-gemini-worker-v1";
+const WORKER_VERSION = process.env.RND_WORKER_VERSION ?? "local-gemini-qwen-worker-v2";
 
 
 interface SourceAsset {
@@ -136,8 +136,7 @@ async function workerId() {
 }
 
 async function assertServer() {
-  const headers = ISOLATED_JOB_ID ? { "x-rnd-worker-job-id": ISOLATED_JOB_ID } : undefined;
-  await verifyRndWorkerHello(await api("/api/rnd/worker/hello", { headers }));
+  await verifyRndWorkerHello(await api("/api/rnd/worker/hello"));
   console.log(`Connected to R&D worker API ${API_BASE}; protocol ${RND_WORKER_PROTOCOL_VERSION}.`);
 }
 
@@ -148,16 +147,12 @@ async function claim(): Promise<ClaimResponse> {
   let response: Response;
   try {
     const headers = new Headers({ "x-rnd-worker-protocol": RND_WORKER_PROTOCOL_VERSION });
-    if (ISOLATED_JOB_ID) headers.set("x-rnd-worker-job-id", ISOLATED_JOB_ID);
     response = await api("/api/rnd/worker/claim", { method: "POST", signal: controller.signal, headers });
   } finally {
     clearTimeout(timeout);
   }
   if (!response.ok) throw new Error(`Claim failed: HTTP ${response.status} ${await response.text()}`);
   const result = await response.json() as ClaimResponse;
-  if (result.job && ISOLATED_JOB_ID && result.job.id !== ISOLATED_JOB_ID) {
-    throw new Error("Claim endpoint returned a job outside the configured isolated one-shot allowlist.");
-  }
   if (result.job && !isClaimGeneration(result.job.claimGeneration)) {
     throw new Error("Claim response did not include a valid claim generation.");
   }
@@ -205,24 +200,142 @@ async function report(job: ClaimedJob, attemptNumber: number, payload: Record<st
   return result;
 }
 
+class LocalHindsightPersistenceError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "LocalHindsightPersistenceError";
+  }
+}
+
+function recordOrEmpty(value: unknown): Record<string, unknown> {
+  return value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : {};
+}
+
+function numberOrNull(value: unknown): number | null {
+  if (typeof value === "number" && Number.isFinite(value)) return value;
+  if (typeof value === "string" && value.trim() && Number.isFinite(Number(value))) return Number(value);
+  return null;
+}
+
+function stringOrNull(value: unknown): string | null {
+  return typeof value === "string" && value.trim() ? value.trim() : null;
+}
+
+async function retainReportedOutcome(
+  job: ClaimedJob,
+  attemptNumber: number,
+  payload: Record<string, unknown>,
+  response: Record<string, unknown>,
+) {
+  const action = stringOrNull(response.action);
+  const status = stringOrNull(response.status);
+  if (status === "QUEUED" || action === "RETRY_QA_INFRASTRUCTURE") return;
+
+  const attemptId = stringOrNull(response.attemptId);
+  if (!attemptId) {
+    if (status === "FAILED" || action === "FAILED" || action === "INFRASTRUCTURE_RETRY_LIMIT_REACHED") {
+      throw new LocalHindsightPersistenceError("The completed R&D report did not return its attempt ID; local retention is unsafe.");
+    }
+    return;
+  }
+
+  const qa = recordOrEmpty(response.qa);
+  const finalVerification = recordOrEmpty(qa.finalVerification);
+  const imageIntegrity = recordOrEmpty(qa.imageIntegrity);
+  const promptOptimization = recordOrEmpty(qa.promptOptimization);
+  const hasPromptOptimization = Object.keys(promptOptimization).length > 0;
+  await withLocalHindsightRuntime(async () => {
+    const existing = await inspectRndOutcome(job.id, attemptNumber);
+    if (existing.status === "found" && (existing.memoryUnitCount ?? 0) > 0) {
+      console.log("Local Hindsight already contains job " + job.id + " attempt " + attemptNumber + "; duplicate retention skipped.");
+      return;
+    }
+    if (existing.status !== "not_found" && existing.status !== "found") {
+      throw new LocalHindsightPersistenceError("Local Hindsight could not verify the existing outcome before retention (" + existing.status + ").");
+    }
+
+    const retention = await retainRndOutcome({
+      jobId: job.id,
+      attemptId,
+      attemptNumber,
+      targetKey: job.target.targetKey,
+      hairstyleId: job.target.hairstyleId,
+      prompt: job.currentPrompt ?? "",
+      verdict: action ?? status ?? "FAILED",
+      overallScore: numberOrNull(qa.overall),
+      identityScore: numberOrNull(qa.identity),
+      styleAccuracy: numberOrNull(qa.styleAccuracy),
+      rootIntegration: numberOrNull(qa.rootIntegration),
+      lightingConsistency: numberOrNull(qa.lightingConsistency),
+      hairOnly: stringOrNull(qa.hairOnly),
+      artifacts: stringOrNull(qa.artifacts),
+      refinement: stringOrNull(finalVerification.refinement) ?? stringOrNull(qa.refinement),
+      refinementApplied: response.refinementApplied === true,
+      finalVerification: Object.keys(finalVerification).length ? {
+        verdict: stringOrNull(finalVerification.verdict),
+        overall: numberOrNull(finalVerification.overall),
+        identity: numberOrNull(finalVerification.identity),
+        styleAccuracy: numberOrNull(finalVerification.styleAccuracy),
+        rootIntegration: numberOrNull(finalVerification.rootIntegration),
+        lightingConsistency: numberOrNull(finalVerification.lightingConsistency),
+        hairOnly: stringOrNull(finalVerification.hairOnly),
+        artifacts: stringOrNull(finalVerification.artifacts),
+      } : null,
+      imageIntegrity: Object.keys(imageIntegrity).length ? {
+        canvasMatch: typeof imageIntegrity.canvasMatch === "boolean" ? imageIntegrity.canvasMatch : null,
+        faceTexturePreservationPass: typeof imageIntegrity.faceTexturePreservationPass === "boolean" ? imageIntegrity.faceTexturePreservationPass : null,
+      } : null,
+      failureCode: stringOrNull(payload.errorCode) ?? stringOrNull(response.code),
+      failureMessage: stringOrNull(payload.errorMessage),
+      promptOptimization: hasPromptOptimization ? {
+        provider: stringOrNull(promptOptimization.provider) ?? undefined,
+        modelAlias: stringOrNull(promptOptimization.modelAlias) ?? undefined,
+        modelSha256: stringOrNull(promptOptimization.modelSha256) ?? undefined,
+        sourcePromptHash: stringOrNull(promptOptimization.sourcePromptHash) ?? undefined,
+        promptHash: stringOrNull(promptOptimization.promptHash) ?? undefined,
+        evidenceIds: Array.isArray(promptOptimization.evidenceIds)
+          ? promptOptimization.evidenceIds.filter((item): item is string => typeof item === "string").slice(0, 4)
+          : undefined,
+        latencyMs: numberOrNull(promptOptimization.latencyMs) ?? undefined,
+        promptTokens: numberOrNull(promptOptimization.promptTokens),
+        completionTokens: numberOrNull(promptOptimization.completionTokens),
+        revisionNote: stringOrNull(promptOptimization.revisionNote) ?? undefined,
+      } : null,
+    });
+    if (retention.status !== "accepted" && retention.status !== "queued") {
+      throw new LocalHindsightPersistenceError("Local Hindsight rejected outcome retention (" + retention.status + ").");
+    }
+    const verified = await inspectRndOutcome(job.id, attemptNumber);
+    if (verified.status !== "found" || (verified.memoryUnitCount ?? 0) < 1) {
+      throw new LocalHindsightPersistenceError("Local Hindsight did not confirm the persisted outcome document.");
+    }
+  }, ensureLocalHindsightRuntime, ensureLocalQwenRuntime);
+  console.log("Local Hindsight retained and verified job " + job.id + " attempt " + attemptNumber + " in bank draftmyhair-rnd; Hindsight stopped and Qwen runtime restored.");
+}
 async function reportWithRetry(job: ClaimedJob, attemptNumber: number, payload: Record<string, unknown>) {
   let lastError: unknown;
   for (let attempt = 1; attempt <= 3; attempt += 1) {
     try {
-      return await report(job, attemptNumber, payload);
+      const result = await report(job, attemptNumber, payload) as Record<string, unknown>;
+      try {
+        await retainReportedOutcome(job, attemptNumber, payload, result);
+      } catch (error) {
+        throw new LocalHindsightPersistenceError(error instanceof Error ? error.message : "Local Hindsight persistence failed.");
+      }
+      return result;
     } catch (error) {
+      if (error instanceof LocalHindsightPersistenceError) throw error;
       lastError = error;
       const message = error instanceof Error ? error.message : String(error);
-      // Authentication and lease conflicts are definitive; retrying could obscure a stale claim.
       if (/HTTP (?:401|409)\b/i.test(message) || attempt === 3) break;
       const delayMs = attempt === 1 ? 5_000 : 15_000;
-      console.error(`Report handoff attempt ${attempt}/3 failed for job ${job.id}; retrying same attempt/artifact in ${delayMs / 1000}s: ${message}`);
+      console.error("Report handoff attempt " + attempt + "/3 failed for job " + job.id +
+        "; retrying same attempt/artifact in " + delayMs / 1000 + "s: " + message);
       await new Promise((resolve) => setTimeout(resolve, delayMs));
     }
   }
   throw lastError instanceof Error ? lastError : new Error(String(lastError ?? "Report handoff failed."));
 }
-
 async function release(job: ClaimedJob) {
   const response = await api("/api/rnd/worker/release", {
     method: "POST",
@@ -236,8 +349,9 @@ function promptRevision(prompt: string) {
   return createHash("sha256").update(prompt, "utf8").digest("hex").slice(0, 16);
 }
 
-async function downloadSource(asset: SourceAsset, jobId: string) {
-  const response = await api(`/api/rnd/worker/source?assetId=${encodeURIComponent(asset.id)}`);
+async function downloadSource(asset: SourceAsset, jobId: string, claimGeneration: string) {
+  const query = new URLSearchParams({ assetId: asset.id, jobId, claimGeneration });
+  const response = await api(`/api/rnd/worker/source?${query.toString()}`);
   if (!response.ok) throw new Error(`Source download failed: HTTP ${response.status} ${await response.text()}`);
   const buffer = Buffer.from(await response.arrayBuffer());
   const actualChecksum = createHash("sha256").update(buffer).digest("hex");
@@ -267,7 +381,7 @@ async function uploadArtifact(job: ClaimedJob, attemptNumber: number, filePath: 
   return body.asset.id;
 }
 
-async function recordSubmission(job: ClaimedJob, phase: "begin" | "submitted") {
+async function recordSubmission(job: ClaimedJob, phase: "begin" | "submitted" | "quota_blocked") {
   const response = await api("/api/rnd/worker/submission", { method: "POST",
     headers: { "content-type": "application/json" }, signal: AbortSignal.timeout(10_000),
     body: JSON.stringify({ jobId: job.id, attemptNumber: job.attemptNumber, claimGeneration: job.claimGeneration, phase }),
@@ -293,10 +407,89 @@ async function processJob(page: Page, job: ClaimedJob, profile: GeminiProfile): 
 
   try {
     if (uploadedArtifactId) {
-      await reportWithRetry(job, attemptNumber, { artifactId: uploadedArtifactId });
+      if (!job.currentPrompt) throw new Error("Claimed job has no current prompt for resumed local QA.");
+      const sourcePath = await downloadSource(job.sourceAsset, job.id, job.claimGeneration);
+      const resumedArtifact = await downloadArtifact(job, attemptNumber, uploadedArtifactId);
+      await evaluateAndReportLocalQa(job, attemptNumber, uploadedArtifactId, sourcePath, resumedArtifact.filePath, new Date().toISOString());
       return "CONTINUE";
     }
-    const sourcePath = await downloadSource(job.sourceAsset, job.id);
+    if (!job.currentPrompt) throw new Error("Claimed job has no current prompt.");
+    if (attemptNumber > 1 && job.currentPrompt.includes("# TARGETED REFINEMENT")) {
+      const optimizationJob = job as ClaimedJob & { promptOptimization?: (PromptOptimizationMetadata & { promptHash: string; appliedAt: string }) | null };
+      const sourcePromptHash = createHash("sha256").update(job.currentPrompt, "utf8").digest("hex");
+      if (optimizationJob.promptOptimization?.promptHash !== sourcePromptHash) {
+        try {
+          const defect = extractTargetedRefinement(job.currentPrompt);
+          if (!defect) throw new Error("Current prompt has no extractable targeted QA correction.");
+          const outcome = await inspectRndOutcome(job.id, attemptNumber - 1);
+          if (outcome.status !== "found" || (outcome.memoryUnitCount ?? 0) < 1) {
+            throw new Error("Local Hindsight has not confirmed a completed prior outcome; refusing to optimize without local memory.");
+          }
+          const hindsight = await recallRndHistoryDetailed([
+            "Draft My Hair historical hairstyle R&D evidence.",
+            "Hairstyle first:", job.target.hairstyleId ?? "unknown",
+            "Observed QA defect:", defect,
+            "Retrieve comparable successful and failed refinements, identity preservation, hair-only integrity, root integration, and style accuracy.",
+            "Exact target key:", job.target.targetKey,
+            "Historical records are contextual references only. Current QA and all protected-region requirements remain authoritative.",
+          ].join(" ").slice(0, 2400), {
+            targetKey: job.target.targetKey,
+            hairstyleId: job.target.hairstyleId,
+          });
+          if (hindsight.status !== "ok" || hindsight.evidence.length < 1) {
+            throw new Error("Local Hindsight returned no target-scoped evidence; refusing an ungrounded optimization.");
+          }
+          await ensureLocalGemmaRuntime();
+          const optimized = await optimizePromptRefinement({
+            currentPrompt: job.currentPrompt,
+            objective: job.target.hardCoreInstruction?.trim() || job.target.targetKey,
+            defect,
+            evidence: hindsight.evidence,
+          });
+          if (optimized.decision !== "APPLY" || !optimized.refinement) {
+            throw new Error("Local Gemma did not return a safe, actionable refinement; no Gemini request will be sent.");
+          }
+          const applyResponse = await api("/api/rnd/worker/apply-refinement", {
+            method: "POST",
+            headers: { "content-type": "application/json" },
+            signal: AbortSignal.timeout(20_000),
+            body: JSON.stringify({
+              jobId: job.id,
+              attemptNumber,
+              claimGeneration: job.claimGeneration,
+              refinement: optimized.refinement,
+              metadata: optimized.metadata,
+            }),
+          });
+          if (!applyResponse.ok) throw new Error("Server rejected the Gemma refinement: HTTP " + applyResponse.status + " " + await applyResponse.text());
+          const applied = await applyResponse.json() as {
+            ok?: boolean; prompt?: string;
+            optimization?: PromptOptimizationMetadata & { promptHash: string; appliedAt: string };
+          };
+          if (!applied.ok || typeof applied.prompt !== "string" || !applied.optimization ||
+              applied.optimization.promptHash !== createHash("sha256").update(applied.prompt, "utf8").digest("hex")) {
+            throw new Error("Server did not return a verified, persisted optimized prompt.");
+          }
+          job.currentPrompt = applied.prompt;
+          optimizationJob.promptOptimization = applied.optimization;
+          console.log("Job " + job.id + ": Gemma 4 E4B optimized attempt " + attemptNumber +
+            "; Hindsight evidence=" + optimized.metadata.evidenceIds.length +
+            "; latency=" + optimized.metadata.latencyMs + "ms; promptHash=" + applied.optimization.promptHash.slice(0, 16) + ".");
+        } catch (optimizerError) {
+          const message = optimizerError instanceof Error ? optimizerError.message : String(optimizerError);
+          captureStatus = "FAIL";
+          captureLastError = ("Local prompt optimization stopped before Gemini submission: " + message).slice(0, 2000);
+          try {
+            await release(job);
+          } catch (releaseError) {
+            captureLastError += (" Release also failed: " + (releaseError instanceof Error ? releaseError.message : String(releaseError))).slice(0, 500);
+            return "RECONCILE";
+          }
+          console.error("Job " + job.id + ": " + captureLastError);
+          return "STOP";
+        }
+      }
+    }    const sourcePath = await downloadSource(job.sourceAsset, job.id, job.claimGeneration);
     sourceDownloaded = true;
     generationStartedAt = new Date().toISOString();
     await openGemini(page);
@@ -330,19 +523,41 @@ async function processJob(page: Page, job: ClaimedJob, profile: GeminiProfile): 
     const duplicate = job.priorArtifactChecksums.includes(captured.checksum);
     console.log("Gemini artifact comparison", { jobId: job.id, attemptNumber, checksum: captured.checksum, duplicate });
     if (duplicate) throw new GeminiConversationError("RND_DUPLICATE_ARTIFACT: capture matches an earlier attempt for this job.");
+
+    try {
+      const captureRecord = await writeGeminiCaptureProvenance({
+        outputDir: OUTPUT_DIR,
+        jobId: job.id,
+        attemptNumber,
+        targetKey: job.target.targetKey,
+        hairstyleId: job.target.hairstyleId,
+        promptText: job.currentPrompt,
+        sourcePath,
+        generatedPath: captured.filePath,
+        expectedSourceSha256: job.sourceAsset.checksum,
+        expectedGeneratedSha256: captured.checksum,
+        generationStartedAt,
+        generatedAt: new Date().toISOString(),
+      });
+      console.log("Gemini Web capture provenance recorded", {
+        caseId: captureRecord.provenance.caseId,
+        promptCompositionVerified: captureRecord.provenance.promptCompositionVerified,
+        exportPromptStatus: captureRecord.provenance.exportPromptStatus ?? "UNVERIFIED",
+        attemptNumber,
+      });
+    } catch (provenanceError) {
+      console.error("Gemini image was captured, but its local Kaggle provenance sidecar could not be written; it will not be exportable until reconciled: " +
+        (provenanceError instanceof Error ? provenanceError.message : String(provenanceError)));
+    }
+
     captureStatus = "PASS";
     captureLastSuccessAt = new Date().toISOString();
     captureLastError = null;
     const artifactId = await uploadArtifact(job, attemptNumber, captured.filePath);
     uploadedArtifactId = artifactId;
 
-    await reportWithRetry(job, attemptNumber, {
-      submittedAt: generationStartedAt,
-      generationStartedAt,
-      generationCompletedAt: new Date().toISOString(),
-      artifactId,
-    });
-    console.log(`Job ${job.id}: attempt ${attemptNumber} uploaded and reported for QA.`);
+    await evaluateAndReportLocalQa(job, attemptNumber, artifactId, sourcePath, captured.filePath, generationStartedAt);
+    console.log(`Job ${job.id}: attempt ${attemptNumber} uploaded and evaluated by local Qwen QA.`);
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
     console.error(`Job ${job.id}: ${message}`);
@@ -353,6 +568,28 @@ async function processJob(page: Page, job: ClaimedJob, profile: GeminiProfile): 
       captureLastError = `Artifact ${uploadedArtifactId} uploaded; report/QA handoff failed: ${message}`.slice(0, 2000);
       console.error(`Job ${job.id}: artifact ${uploadedArtifactId} is retained; stopping for lease recovery/reconciliation.`);
       return "RECONCILE";
+    }
+
+    if (error instanceof GeminiProfileExhaustedError) {
+      // This error is raised only when the current assistant turn explicitly
+      // returns Gemini's quota-rejection text and contains no generated image.
+      await markProfileExhausted(profile.id, message);
+      try {
+        if (submissionMayHaveStarted) {
+          await recordSubmission(job, "quota_blocked");
+        } else {
+          await release(job);
+        }
+      } catch (quotaReleaseError) {
+        captureStatus = "FAIL";
+        captureLastError = "Gemini explicitly rejected generation for quota, but the R&D reservation could not be safely requeued. Operator reconciliation is required.";
+        console.error(`Job ${job.id}: quota was detected, but safe reservation release failed: ${quotaReleaseError instanceof Error ? quotaReleaseError.message : String(quotaReleaseError)}`);
+        return "RECONCILE";
+      }
+      captureStatus = "UNKNOWN";
+      captureLastError = `Gemini quota exhausted for profile ${profile.id}; no image was returned and the R&D attempt was requeued without consuming a generation attempt.`;
+      console.log(`Job ${job.id}: explicit Gemini quota rejection recorded; switching profiles without consuming an R&D generation attempt.`);
+      return "ROTATE";
     }
 
     if (submissionMayHaveStarted) {
@@ -485,6 +722,7 @@ async function main() {
   let statusTimer: ReturnType<typeof setInterval> | null = null;
   let context: BrowserContext | null = null;
   let shutdownRequested = false;
+  let localRuntimeSwitchAttempted = false;
   let statusUpdates = Promise.resolve();
   let acknowledgeReconciliation: (() => void) | null = null;
   const onSigint = () => {
@@ -525,6 +763,15 @@ async function main() {
       console.error(`Worker STOPPED status cleanup failed: ${error instanceof Error ? error.message : String(error)}`);
     }
     await closeContextSafely();
+    if (localRuntimeSwitchAttempted) {
+      try {
+        await ensureLocalQwenRuntime();
+        console.log("Local R&D shutdown restored Qwen visual QA and stopped the Hindsight/Gemma session.");
+      } catch (error) {
+        console.error("Qwen runtime restoration after worker shutdown failed: " + (error instanceof Error ? error.message : String(error)));
+        throw error;
+      }
+    }
   };
 
   process.on("SIGINT", onSigint);
@@ -532,6 +779,11 @@ async function main() {
     await mkdir(OUTPUT_DIR, { recursive: true });
     console.log(`DMH R&D worker ${await workerId()} starting.`);
     console.log(`API: ${API_BASE}`);
+    const hindsightConfig = await initializeLocalHindsight();
+    localRuntimeSwitchAttempted = true;
+    await ensureLocalHindsightRuntime();
+    await verifyLocalHindsight();
+    console.log("Local Hindsight verified at 127.0.0.1:8888; bank " + hindsightConfig.bankId + ".");
     await assertServer();
 
     let geminiProfile = await selectGeminiProfile();
@@ -616,16 +868,13 @@ async function main() {
         }
         return;
       }
-      if (RUN_ONCE) {
-        console.log("RND_WORKER_ONCE enabled; the one-shot run is finished and will not claim another job.");
-        return;
-      }
       if (action === "STOP") {
         console.error("R&D worker stopped safely after a non-recoverable execution or handoff error. Check the preceding log; no automatic restriction bypass was attempted.");
         return;
       }
       if (action === "ROTATE") {
         await closeContextSafely();
+        let rotated = false;
         while (!shutdownRequested) {
           try {
             geminiProfile = await selectGeminiProfile();
@@ -635,13 +884,26 @@ async function main() {
             session = await launchGeminiSession(geminiProfile);
             context = session.context;
             page = session.page;
+            rotated = true;
             break;
           } catch (error) {
             console.error(`No alternate Gemini profile is currently eligible: ${error instanceof Error ? error.message : String(error)}`);
-            if (shutdownRequested) break;
+            if (shutdownRequested || RUN_ONCE) break;
             await new Promise((resolve) => setTimeout(resolve, POLL_MS));
           }
         }
+        if (!rotated) {
+          if (RUN_ONCE) console.error("One-shot worker found no eligible alternate Gemini profile; the quota-blocked job remains safely queued.");
+          return;
+        }
+        // A confirmed quota rejection requeues the same job without consuming
+        // an R&D attempt. Even in one-shot mode, continue once with the next
+        // eligible profile rather than exiting before automatic failover.
+        continue;
+      }
+      if (RUN_ONCE) {
+        console.log("RND_WORKER_ONCE enabled; the one-shot run is finished and will not claim another job.");
+        return;
       }
     }
   } finally {
@@ -654,3 +916,108 @@ main().catch((error) => {
   console.error(error instanceof Error ? error.stack ?? error.message : String(error));
   process.exitCode = 1;
 });
+
+
+async function downloadArtifact(job: ClaimedJob, attemptNumber: number, artifactId: string) {
+  const query = new URLSearchParams({
+    jobId: job.id,
+    artifactId,
+    attemptNumber: String(attemptNumber),
+    claimGeneration: job.claimGeneration,
+  });
+  const response = await api("/api/rnd/worker/artifacts?" + query.toString());
+  if (!response.ok) {
+    throw new LocalRndQaError("RND_LOCAL_QA_INFRASTRUCTURE", "Generated artifact retrieval failed with HTTP " + response.status + ".");
+  }
+  const buffer = Buffer.from(await response.arrayBuffer());
+  const expectedChecksum = response.headers.get("x-rnd-sha256");
+  const actualChecksum = createHash("sha256").update(buffer).digest("hex");
+  if (!expectedChecksum || expectedChecksum !== actualChecksum || buffer.length <= 0) {
+    throw new LocalRndQaError("RND_LOCAL_QA_INVALID_RESPONSE", "Downloaded generated artifact failed its checksum verification.");
+  }
+  const mimeType = (response.headers.get("content-type") ?? "image/png").split(";")[0].trim().toLowerCase();
+  if (!["image/jpeg", "image/png", "image/webp"].includes(mimeType)) {
+    throw new LocalRndQaError("RND_LOCAL_QA_INVALID_RESPONSE", "Downloaded generated artifact has an unsupported image type.");
+  }
+  const extension = mimeType === "image/jpeg" ? "jpg" : mimeType === "image/webp" ? "webp" : "png";
+  await mkdir(OUTPUT_DIR, { recursive: true });
+  const filePath = path.join(OUTPUT_DIR, "generated-" + job.id + "-attempt-" + attemptNumber + "." + extension);
+  await writeFile(filePath, buffer);
+  return { filePath, mimeType };
+}
+
+async function evaluateAndReportLocalQa(
+  job: ClaimedJob,
+  attemptNumber: number,
+  artifactId: string,
+  sourcePath: string,
+  generatedPath: string,
+  generationStartedAt: string | null,
+) {
+  if (!job.currentPrompt) throw new Error("Claimed job has no authoritative prompt for local QA.");
+  let evaluation: {
+    qa: Awaited<ReturnType<typeof runLocalRndQa>>["qa"];
+    finalVerification: Awaited<ReturnType<typeof runLocalRndFinalVerification>>["finalVerification"] | null;
+    localQa: {
+      verificationMode: "same-model-second-pass";
+      primary: Awaited<ReturnType<typeof runLocalRndQa>>["metadata"];
+      final: Awaited<ReturnType<typeof runLocalRndFinalVerification>>["metadata"] | null;
+    };
+  };
+
+  try {
+    let sourceBuffer: Buffer;
+    let generatedBuffer: Buffer;
+    try {
+      [sourceBuffer, generatedBuffer] = await Promise.all([readFile(sourcePath), readFile(generatedPath)]);
+    } catch {
+      throw new LocalRndQaError("RND_LOCAL_QA_INFRASTRUCTURE", "Local QA could not read the original and generated image files.");
+    }
+
+    const primary = await runLocalRndQa(sourceBuffer, generatedBuffer, job.currentPrompt);
+    const firstGatePass =
+      primary.qa.verdict === "APPROVE" &&
+      primary.qa.overall >= 9.5 &&
+      primary.qa.identity >= 9.5 &&
+      primary.qa.styleAccuracy >= 9.5 &&
+      primary.qa.rootIntegration >= 9.5 &&
+      primary.qa.lightingConsistency >= 9.5 &&
+      primary.qa.hairOnly === "PASS" &&
+      primary.qa.artifacts === "NONE";
+
+    const final = firstGatePass
+      ? await runLocalRndFinalVerification(sourceBuffer, generatedBuffer, job.currentPrompt)
+      : null;
+
+    evaluation = {
+      qa: primary.qa,
+      finalVerification: final?.finalVerification ?? null,
+      localQa: {
+        verificationMode: "same-model-second-pass",
+        primary: primary.metadata,
+        final: final?.metadata ?? null,
+      },
+    };
+  } catch (error) {
+    if (!(error instanceof LocalRndQaError)) throw error;
+    const timestamp = generationStartedAt ?? new Date().toISOString();
+    return reportWithRetry(job, attemptNumber, {
+      submittedAt: timestamp,
+      generationStartedAt: timestamp,
+      generationCompletedAt: new Date().toISOString(),
+      artifactId,
+      qaError: { code: error.code, message: error.message },
+    });
+  }
+
+  const timestamp = generationStartedAt ?? new Date().toISOString();
+  return reportWithRetry(job, attemptNumber, {
+    submittedAt: timestamp,
+    generationStartedAt: timestamp,
+    generationCompletedAt: new Date().toISOString(),
+    artifactId,
+    qa: evaluation.qa,
+    finalVerification: evaluation.finalVerification,
+    localQa: evaluation.localQa,
+  });
+}

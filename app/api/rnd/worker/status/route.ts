@@ -2,6 +2,7 @@ import { NextResponse } from "next/server";
 import { prisma } from "@/lib/prisma";
 import { Prisma } from "@prisma/client";
 import { requireRndWorker } from "@/lib/rnd/worker-auth";
+import { checkRndWorkerJobScope } from "@/lib/rnd/worker-job-scope";
 
 export const runtime = "nodejs";
 
@@ -23,20 +24,25 @@ export async function POST(request: Request) {
   if (!workerId) return NextResponse.json({ error: "x-rnd-worker-id is required" }, { status: 400 });
   const body = (await request.json().catch(() => null)) as StatusBody | null;
   if (!body) return NextResponse.json({ error: "Invalid JSON body" }, { status: 400 });
+  const currentJobId = stringOrNull(body.currentJobId);
+  if (currentJobId) {
+    const scope = checkRndWorkerJobScope(currentJobId);
+    if (!scope.ok) return NextResponse.json({ code: scope.code }, { status: scope.status });
+  }
   const now = new Date();
   const row = await prisma.rnDWorkerStatus.upsert({
     where: { workerId },
     create: {
       workerId, workerVersion: stringOrNull(body.workerVersion), protocolVersion: stringOrNull(body.protocolVersion),
       workerState: stringOrNull(body.workerState) ?? "ONLINE", activeProfileId: stringOrNull(body.activeProfileId),
-      activeProfileLabel: stringOrNull(body.activeProfileLabel), currentJobId: stringOrNull(body.currentJobId),
+      activeProfileLabel: stringOrNull(body.activeProfileLabel), currentJobId,
       captureStatus: stringOrNull(body.captureStatus) ?? "UNKNOWN", captureLastSuccessAt: dateOrNull(body.captureLastSuccessAt),
       captureLastError: stringOrNull(body.captureLastError), profileSnapshot: jsonOrNull(body.profileSnapshot), lastHeartbeatAt: now,
     },
     update: {
       workerVersion: stringOrNull(body.workerVersion), protocolVersion: stringOrNull(body.protocolVersion),
       workerState: stringOrNull(body.workerState) ?? "ONLINE", activeProfileId: stringOrNull(body.activeProfileId),
-      activeProfileLabel: stringOrNull(body.activeProfileLabel), currentJobId: stringOrNull(body.currentJobId),
+      activeProfileLabel: stringOrNull(body.activeProfileLabel), currentJobId,
       captureStatus: stringOrNull(body.captureStatus) ?? "UNKNOWN", captureLastSuccessAt: dateOrNull(body.captureLastSuccessAt),
       captureLastError: stringOrNull(body.captureLastError), profileSnapshot: jsonOrNull(body.profileSnapshot), lastHeartbeatAt: now,
     },

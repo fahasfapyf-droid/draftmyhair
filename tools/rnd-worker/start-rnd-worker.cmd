@@ -31,11 +31,8 @@ if not exist ".env" (
   exit /b 1
 )
 
-if not exist "profiles.json" (
-  echo Creating local Gemini profile registry from profiles.example.json...
-  copy /Y "profiles.example.json" "profiles.json" >nul
-  echo Review tools\rnd-worker\profiles.json before running unattended R&D.
-)
+echo The worker will use the effective profile registry selected by RND_GEMINI_PROFILES_FILE in .env.
+echo No repository-level profiles.json is created when an external registry is configured.
 
 if not exist "node_modules\.bin\playwright.cmd" (
   echo Installing Playwright Chromium...

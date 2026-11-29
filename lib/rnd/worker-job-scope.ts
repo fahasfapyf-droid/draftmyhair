@@ -1,0 +1,65 @@
+export type RndWorkerJobScope =
+  | { kind: "unrestricted" }
+  | { kind: "isolated"; jobIds: string[] }
+  | { kind: "invalid"; code: "RND_WORKER_JOB_SCOPE_REQUIRED" | "RND_WORKER_JOB_SCOPE_INVALID" };
+
+const JOB_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/;
+const MAX_ISOLATED_JOB_IDS = 25;
+
+/**
+ * Preview workers must always be bound to a finite, exact set of job IDs.
+ * RND_WORKER_ISOLATED_JOB_IDS supports one batch deployment; the legacy
+ * RND_WORKER_ISOLATED_JOB_ID remains compatible and, when both are present,
+ * must be a member of the explicit list.
+ */
+export function resolveRndWorkerJobScope(
+  env: NodeJS.ProcessEnv = process.env,
+): RndWorkerJobScope {
+  const rawList = typeof env.RND_WORKER_ISOLATED_JOB_IDS === "string"
+    ? env.RND_WORKER_ISOLATED_JOB_IDS.trim()
+    : "";
+  const rawSingle = typeof env.RND_WORKER_ISOLATED_JOB_ID === "string"
+    ? env.RND_WORKER_ISOLATED_JOB_ID.trim()
+    : "";
+
+  if (!rawList && !rawSingle) {
+    return env.VERCEL_ENV === "preview" || env.RND_WORKER_REQUIRE_ISOLATED_JOB_ID === "1"
+      ? { kind: "invalid", code: "RND_WORKER_JOB_SCOPE_REQUIRED" }
+      : { kind: "unrestricted" };
+  }
+
+  const jobIds = rawList ? rawList.split(",").map((value) => value.trim()) : [rawSingle];
+  if (
+    jobIds.length < 1 ||
+    jobIds.length > MAX_ISOLATED_JOB_IDS ||
+    jobIds.some((jobId) => !JOB_ID_PATTERN.test(jobId)) ||
+    new Set(jobIds).size !== jobIds.length ||
+    (rawSingle && !jobIds.includes(rawSingle))
+  ) {
+    return { kind: "invalid", code: "RND_WORKER_JOB_SCOPE_INVALID" };
+  }
+
+  return { kind: "isolated", jobIds };
+}
+
+export function checkRndWorkerJobScope(
+  jobId: unknown,
+  env: NodeJS.ProcessEnv = process.env,
+): { ok: true } | { ok: false; status: 403 | 503; code: string } {
+  const scope = resolveRndWorkerJobScope(env);
+  if (scope.kind === "invalid") {
+    return { ok: false, status: 503, code: scope.code };
+  }
+  if (scope.kind === "isolated" && (typeof jobId !== "string" || !scope.jobIds.includes(jobId))) {
+    return { ok: false, status: 403, code: "RND_WORKER_JOB_SCOPE_MISMATCH" };
+  }
+  return { ok: true };
+}
+
+export function rndWorkerJobScopeWhere(scope: RndWorkerJobScope = resolveRndWorkerJobScope()) {
+  if (scope.kind === "invalid") return null;
+  if (scope.kind === "unrestricted") return {};
+  return scope.jobIds.length === 1
+    ? { id: scope.jobIds[0] }
+    : { id: { in: scope.jobIds } };
+}

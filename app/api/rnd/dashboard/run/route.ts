@@ -43,22 +43,41 @@ export async function POST(request: Request) {
   const styleIds = Array.from(new Set(uniqueAssignments.map((x) => x.styleId)));
   const sourceAssetIds = Array.from(new Set(uniqueAssignments.map((x) => x.sourceAssetId)));
   const [styles, sources] = await Promise.all([
-    prisma.hairstyle.findMany({ where: { id: { in: styleIds }, isActive: true }, select: { id: true, name: true, slug: true, serviceType: true } }),
+    prisma.hairstyle.findMany({ where: { id: { in: styleIds }, isActive: true }, select: { id: true, name: true, slug: true, promptKey: true, serviceType: true } }),
     prisma.rnDAsset.findMany({ where: { id: { in: sourceAssetIds }, kind: "SOURCE" }, select: { id: true } }),
   ]);
   if (styles.length !== styleIds.length || sources.length !== sourceAssetIds.length) return NextResponse.json({ error: "One or more selected targets or source photos no longer exist." }, { status: 400 });
+  const prepared: Array<{
+    style: (typeof styles)[number];
+    source: (typeof sources)[number];
+    instruction: string;
+    built: Awaited<ReturnType<typeof generateAutonomousPrompt>>;
+  }> = [];
+  try {
+    for (const assignment of uniqueAssignments) {
+      const style = styles.find((x) => x.id === assignment.styleId)!;
+      const source = sources.find((x) => x.id === assignment.sourceAssetId)!;
+      if (!style.promptKey) throw new Error("RND_PROMPT_KEY_MISSING");
+      const instruction = "Develop a production-quality " + style.name + " " + style.serviceType.toLowerCase().replaceAll("_", " ") + " transformation. This is an R&D validation run; transform only the requested service while preserving the subject identity and original photograph.";
+      const built = await generateAutonomousPrompt(instruction, { targetKey: style.promptKey });
+      prepared.push({ style, source, instruction, built });
+    }
+  } catch {
+    return NextResponse.json({
+      error: "One or more selected hairstyles do not have a unique, valid prompt in the authoritative prompt export.",
+      code: "RND_PROMPT_SOURCE_UNAVAILABLE",
+    }, { status: 422 });
+  }
+
   const campaignName = name || "R&D Run " + new Date().toISOString().slice(0, 16).replace("T", " ");
   const campaign = await prisma.rnDCampaign.create({ data: { name: campaignName, status: "RUNNING", autoAdvanceEnabled: true, createdByUserId: session.user.id } });
   let created = 0;
-  for (const assignment of uniqueAssignments) {
-    const style = styles.find((x) => x.id === assignment.styleId)!;
-    const source = sources.find((x) => x.id === assignment.sourceAssetId)!;
-    const instruction = "Develop a production-quality " + style.name + " " + style.serviceType.toLowerCase().replaceAll("_", " ") + " transformation. This is an R&D validation run; transform only the requested service while preserving the subject identity and original photograph.";
-    const built = await generateAutonomousPrompt(instruction);
+  for (const item of prepared) {
+    const { style, source, instruction, built } = item;
     const target = await prisma.rnDTarget.create({
       data: { campaignId: campaign.id, targetType: "SINGLE", targetKey: "rnd-" + style.slug + "-" + source.id.slice(-8) + "-" + Date.now() + "-" + created, hairstyleId: style.id, hardCoreInstruction: instruction, sourceAssetId: source.id, status: "QUEUED" },
     });
-    await prisma.rnDJob.create({ data: { targetId: target.id, status: "QUEUED", promptVersionNumber: 1, currentPrompt: built.prompt, queuedAt: new Date() } });
+    await prisma.rnDJob.create({ data: { targetId: target.id, status: "QUEUED", promptVersionNumber: 1, currentPrompt: built.prompt, queuedAt: new Date(), planningDiagnostics: built.diagnostics } });
     created++;
   }
   return NextResponse.json({ ok: true, campaignId: campaign.id, created, message: created + " R&D jobs queued." });

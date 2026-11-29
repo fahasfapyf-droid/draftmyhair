@@ -1,10 +1,10 @@
 import { configuredGenerationBudget, generationBudget } from "@/lib/rnd/retry-policy";
+import { resolveRndWorkerJobScope, rndWorkerJobScopeWhere } from "@/lib/rnd/worker-job-scope";
 import { NextResponse } from "next/server";
 import { randomUUID } from "node:crypto";
 import { prisma } from "@/lib/prisma";
 import { readPriorRndArtifactChecksums } from "@/lib/rnd/artifact-checksums";
 import { MAX_RND_INFRASTRUCTURE_RETRIES, requireRndWorker, RND_WORKER_LEASE_SECONDS, RND_WORKER_PROTOCOL_VERSION } from "@/lib/rnd/worker-auth";
-import { resolveRndWorkerClaimJobId, RND_WORKER_ISOLATED_JOB_ID_HEADER } from "@/lib/rnd/worker-claim-policy";
 
 export const runtime = "nodejs";
 export async function POST(request: Request) {
@@ -14,48 +14,42 @@ export async function POST(request: Request) {
     return NextResponse.json({ code: "RND_WORKER_PROTOCOL_REQUIRED" }, { status: 409 });
   }
 
-  const claimPolicy = resolveRndWorkerClaimJobId(
-    process.env.RND_WORKER_ISOLATED_JOB_ID,
-    request.headers.get(RND_WORKER_ISOLATED_JOB_ID_HEADER),
-  );
-  if (!claimPolicy.ok) return NextResponse.json({ code: claimPolicy.code }, { status: claimPolicy.status });
-  const isolatedJobId = claimPolicy.jobId;
 
   let globalBudget: number;
   try { globalBudget = configuredGenerationBudget(); } catch { return NextResponse.json({ code: "RND_INVALID_ATTEMPT_BUDGET" }, { status: 503 }); }
   const workerId = request.headers.get("x-rnd-worker-id")?.trim() || randomUUID();
+  const scope = resolveRndWorkerJobScope();
+  const jobIdFilter = rndWorkerJobScopeWhere(scope);
+  if (!jobIdFilter) return NextResponse.json({ code: scope.kind === "invalid" ? scope.code : "RND_WORKER_JOB_SCOPE_INVALID" }, { status: 503 });
+  const isolatedScope = scope.kind === "isolated";
+
   const now = new Date();
   const leaseExpiresAt = new Date(now.getTime() + RND_WORKER_LEASE_SECONDS * 1000);
 
   const claimed = await prisma.$transaction(async (tx) => {
     await tx.$queryRaw`WITH lock AS (SELECT pg_advisory_xact_lock(hashtext('draftmyhair-rnd-generation'))) SELECT 1 AS locked FROM lock`;
 
-    // Isolated one-shot claims must not run a global sweep: unrelated queued
-    // and historical PROCESSING jobs are outside the single-job allowlist.
-    if (!isolatedJobId) {
-      // Stop stale runaway jobs before claiming any more work. The ceiling applies
-      // to actual generated attempts, not profile-quota rotations.
-      const overLimitJobs = await tx.rnDJob.findMany({
-        where: { status: { in: ["QUEUED", "PROCESSING"] }, attemptCount: { gte: globalBudget } },
-        select: { id: true, targetId: true },
+    // Stop stale runaway jobs before claiming more work. The durable budget applies
+    // to actual generated attempts, not profile-quota rotations.
+    const overLimitJobs = await tx.rnDJob.findMany({
+      where: { ...jobIdFilter, status: { in: ["QUEUED", "PROCESSING"] }, attemptCount: { gte: globalBudget } },
+      select: { id: true, targetId: true },
+    });
+    for (const overLimit of overLimitJobs) {
+      const stopped = await tx.rnDJob.updateMany({
+        where: { ...jobIdFilter, id: overLimit.id, status: { in: ["QUEUED", "PROCESSING"] }, attemptCount: { gte: globalBudget } },
+        data: {
+          status: "FAILED",
+          leaseOwner: null,
+          leaseExpiresAt: null,
+          completedAt: now,
+          failureCode: "RND_CONVERGENCE_LIMIT",
+          failureMessage: `R&D stopped after ${globalBudget} attempts without satisfying every hard-pass gate.`,
+        },
       });
-      for (const overLimit of overLimitJobs) {
-        const stopped = await tx.rnDJob.updateMany({
-          where: { id: overLimit.id, status: { in: ["QUEUED", "PROCESSING"] }, attemptCount: { gte: globalBudget } },
-          data: {
-            status: "FAILED",
-            leaseOwner: null,
-            leaseExpiresAt: null,
-            completedAt: now,
-            failureCode: "RND_CONVERGENCE_LIMIT",
-            failureMessage: `R&D stopped after ${globalBudget} attempts without satisfying every hard-pass gate.`,
-          },
-        });
-        if (stopped.count === 1) await tx.rnDTarget.update({ where: { id: overLimit.targetId }, data: { status: "FAILED" } });
-      }
+      if (stopped.count === 1) await tx.rnDTarget.update({ where: { id: overLimit.targetId }, data: { status: "FAILED" } });
     }
-
-    // Visual convergence and infrastructure recovery have separate durable caps.
+// Visual convergence and infrastructure recovery have separate durable caps.
 
     // Queue priority fix: queued regression work must win before lease recovery.
     // Always prefer genuinely QUEUED work over an expired PROCESSING lease.
@@ -63,9 +57,7 @@ export async function POST(request: Request) {
     // must not preempt a fresh regression job waiting in the queue.
     const queuedCandidate = await tx.rnDJob.findFirst({
       where: {
-        ...(isolatedJobId
-          ? { id: isolatedJobId, attemptCount: 0, infrastructureRetryCount: 0 }
-          : { attemptCount: { lt: globalBudget } }),
+        ...jobIdFilter,
         status: "QUEUED",
         OR: [{ nextEligibleAt: null }, { nextEligibleAt: { lte: now } }],
       },
@@ -73,24 +65,23 @@ export async function POST(request: Request) {
       select: { id: true, targetId: true, attemptCount: true, currentPrompt: true, status: true, startedAt: true, maxGenerationAttempts: true, infrastructureRetryCount: true },
     });
 
-    // An isolated run is QUEUED-only. It never falls back to expired lease recovery.
-    const candidate = isolatedJobId
-      ? queuedCandidate
-      : queuedCandidate ??
-        (await tx.rnDJob.findFirst({
-          where: {
-            status: "PROCESSING",
-            attemptCount: { lt: globalBudget },
-            OR: [{ leaseExpiresAt: null }, { leaseExpiresAt: { lt: now } }],
-          },
-          orderBy: { queuedAt: "desc" },
-          select: { id: true, targetId: true, attemptCount: true, currentPrompt: true, status: true, startedAt: true, maxGenerationAttempts: true, infrastructureRetryCount: true },
-        }));
+    const candidate =
+      queuedCandidate ??
+      (await tx.rnDJob.findFirst({
+        where: {
+          ...jobIdFilter,
+          status: "PROCESSING",
+          attemptCount: { lt: globalBudget },
+          OR: [{ leaseExpiresAt: null }, { leaseExpiresAt: { lt: now } }],
+        },
+        orderBy: { queuedAt: "desc" },
+        select: { id: true, targetId: true, attemptCount: true, currentPrompt: true, status: true, startedAt: true, maxGenerationAttempts: true, infrastructureRetryCount: true },
+      }));
 
     if (!candidate) return null;
     if (candidate.attemptCount >= generationBudget(candidate.maxGenerationAttempts) || candidate.infrastructureRetryCount > MAX_RND_INFRASTRUCTURE_RETRIES) {
       const code = candidate.infrastructureRetryCount > MAX_RND_INFRASTRUCTURE_RETRIES ? "RND_INFRASTRUCTURE_RETRY_LIMIT" : "RND_CONVERGENCE_LIMIT";
-      const stopped = await tx.rnDJob.updateMany({ where: { id: candidate.id, status: candidate.status, startedAt: candidate.startedAt, attemptCount: candidate.attemptCount },
+      const stopped = await tx.rnDJob.updateMany({ where: { ...jobIdFilter, id: candidate.id, status: candidate.status, startedAt: candidate.startedAt, attemptCount: candidate.attemptCount },
         data: { status: "FAILED", leaseOwner: null, leaseExpiresAt: null, completedAt: now, failureCode: code, failureMessage: "R&D durable budget exhausted; no further generation authorized." } });
       if (stopped.count === 1) await tx.rnDTarget.update({ where: { id: candidate.targetId }, data: { status: "FAILED" } });
       return null;
@@ -99,7 +90,7 @@ export async function POST(request: Request) {
     const attemptNumber = candidate.attemptCount + 1;
     // An isolated job must be genuinely fresh: no pre-existing reservation may
     // be adopted, resumed, or reconciled by this one-shot worker.
-    if (isolatedJobId) {
+    if (isolatedScope) {
       const existingReservation = await tx.rnDAttempt.findUnique({
         where: { jobId_attemptNumber: { jobId: candidate.id, attemptNumber } },
         select: { id: true },
@@ -110,10 +101,11 @@ export async function POST(request: Request) {
     const claimStartedAt = new Date(Math.max(now.getTime(), (candidate.startedAt?.getTime() ?? 0) + 1));
     const updated = await tx.rnDJob.updateMany({
       where: {
+        ...jobIdFilter,
         id: candidate.id,
         startedAt: candidate.startedAt,
         attemptCount: candidate.attemptCount,
-        ...(isolatedJobId
+        ...(isolatedScope
           ? { status: "QUEUED", OR: [{ nextEligibleAt: null }, { nextEligibleAt: { lte: now } }] }
           : {
               OR: [
@@ -126,9 +118,9 @@ export async function POST(request: Request) {
     });
     if (updated.count !== 1) return null;
 
-    const reservation = isolatedJobId ? null : await tx.rnDAttempt.findUnique({
+    const reservation = isolatedScope ? null : await tx.rnDAttempt.findUnique({
       where: { jobId_attemptNumber: { jobId: candidate.id, attemptNumber } },
-      select: { id: true, artifactId: true, generationStartedAt: true, generationCompletedAt: true, promptRevision: true, errorCode: true },
+      select: { id: true, artifactId: true, generationStartedAt: true, generationCompletedAt: true, promptRevision: true, errorCode: true, qaJson: true },
     });
     if (candidate.status === "PROCESSING") {
       const recovered = reservation && await tx.rnDAttempt.update({
@@ -185,7 +177,10 @@ export async function POST(request: Request) {
     });
     if (!job) return null;
     const priorArtifactChecksums = completedArtifact ? [] : await readPriorRndArtifactChecksums(tx, job.id, attemptNumber);
-    return { ...job, resumeArtifactId: completedArtifact, priorArtifactChecksums };
+    const promptOptimization = reservation?.qaJson && typeof reservation.qaJson === "object" && !Array.isArray(reservation.qaJson)
+      ? (reservation.qaJson as Record<string, unknown>).promptOptimization ?? null
+      : null;
+    return { ...job, resumeArtifactId: completedArtifact, priorArtifactChecksums, promptOptimization };
   });
 
   if (!claimed) return NextResponse.json({ ok: true, job: null });
@@ -205,6 +200,7 @@ export async function POST(request: Request) {
       priorArtifactChecksums: claimed.priorArtifactChecksums,
       promptVersionNumber: claimed.promptVersionNumber,
       currentPrompt: claimed.currentPrompt,
+      promptOptimization: claimed.promptOptimization,
       attemptCount: claimed.attemptCount,
       attemptNumber,
       target: {

@@ -2,6 +2,8 @@ import { NextResponse } from "next/server";
 import { prisma } from "@/lib/prisma";
 import { requireRndWorker } from "@/lib/rnd/worker-auth";
 import { fenceRndReportLease, parseRndClaimGeneration } from "@/lib/rnd/report-lease-fence";
+import { isQuotaBlockedAttemptSafe } from "@/lib/rnd/quota-blocked-submission";
+import { checkRndWorkerJobScope } from "@/lib/rnd/worker-job-scope";
 
 export const runtime = "nodejs";
 
@@ -15,25 +17,114 @@ export async function POST(request: Request) {
   const claimStartedAt = parseRndClaimGeneration(body?.claimGeneration);
   const phase = body?.phase;
   if (!workerId || !jobId || !Number.isInteger(attemptNumber) || attemptNumber < 1 || attemptNumber > 5 ||
-      !claimStartedAt || (phase !== "begin" && phase !== "submitted")) {
+      !claimStartedAt || (phase !== "begin" && phase !== "submitted" && phase !== "quota_blocked")) {
     return NextResponse.json({ code: "RND_SUBMISSION_REQUEST_INVALID" }, { status: 400 });
   }
+  const scope = checkRndWorkerJobScope(jobId);
+  if (!scope.ok) return NextResponse.json({ code: scope.code }, { status: scope.status });
+
   const committed = await prisma.$transaction(async (tx) => {
-    const attempt = await tx.rnDAttempt.findUnique({
-      where: { jobId_attemptNumber: { jobId, attemptNumber } }, select: { id: true },
+    const job = await tx.rnDJob.findUnique({
+      where: { id: jobId },
+      select: { id: true, targetId: true, status: true, attemptCount: true, leaseOwner: true, startedAt: true },
     });
-    if (!attempt || !await fenceRndReportLease(tx, { jobId, workerId, claimStartedAt,
-      expectedAttemptCount: attemptNumber - 1, attemptId: attempt.id, attemptNumber })) return false;
+    const attempt = await tx.rnDAttempt.findUnique({
+      where: { jobId_attemptNumber: { jobId, attemptNumber } },
+      select: {
+        id: true,
+        verdict: true,
+        promptRevision: true,
+        generationStartedAt: true,
+        submittedAt: true,
+        generationCompletedAt: true,
+        artifactId: true,
+        errorCode: true,
+      },
+    });
+    if (!job || !attempt || !await fenceRndReportLease(tx, {
+      jobId, workerId, claimStartedAt,
+      expectedAttemptCount: attemptNumber - 1,
+      attemptId: attempt.id,
+      attemptNumber,
+    })) return false;
 
     const now = new Date();
+
+    if (phase === "quota_blocked") {
+      // A quota rejection is retryable only when the current assistant turn
+      // explicitly returned the Gemini limit message and no image/artifact exists.
+      // The worker may reset this reservation without consuming a generation attempt.
+      if (!isQuotaBlockedAttemptSafe(attempt) || job.status !== "PROCESSING" || job.leaseOwner !== workerId ||
+          job.attemptCount !== attemptNumber - 1 || !job.startedAt || job.startedAt.getTime() !== claimStartedAt.getTime()) {
+        return false;
+      }
+
+      const requeued = await tx.rnDJob.updateMany({
+        where: {
+          id: jobId,
+          status: "PROCESSING",
+          leaseOwner: workerId,
+          startedAt: claimStartedAt,
+          attemptCount: attemptNumber - 1,
+        },
+        data: {
+          status: "QUEUED",
+          leaseOwner: null,
+          leaseExpiresAt: null,
+          heartbeatAt: null,
+          nextEligibleAt: now,
+          completedAt: null,
+          failureCode: null,
+          failureMessage: null,
+        },
+      });
+      if (requeued.count !== 1) return false;
+
+      const reset = await tx.rnDAttempt.updateMany({
+        where: {
+          id: attempt.id,
+          verdict: "REFINE",
+          promptRevision: "reserved-v2",
+          generationStartedAt: attempt.generationStartedAt,
+          submittedAt: attempt.submittedAt,
+          generationCompletedAt: null,
+          artifactId: null,
+          errorCode: attempt.errorCode,
+        },
+        data: {
+          generationStartedAt: null,
+          submittedAt: null,
+          errorCode: null,
+          errorMessage: null,
+        },
+      });
+      if (reset.count !== 1) throw new Error("Quota-blocked R&D reservation changed during safe requeue.");
+      await tx.rnDTarget.update({
+        where: { id: job.targetId },
+        data: { status: "QUEUED", currentJobId: jobId },
+      });
+      return true;
+    }
+
     const changed = await tx.rnDAttempt.updateMany({
-      where: { id: attempt.id, verdict: "REFINE", artifactId: null, promptRevision: "reserved-v2",
-        ...(phase === "begin" ? { generationStartedAt: null } : { errorCode: "RND_SUBMISSION_UNCERTAIN" }) },
-      data: phase === "begin" ? { generationStartedAt: now, errorCode: "RND_SUBMISSION_UNCERTAIN" } :
-        { submittedAt: now, errorCode: "RND_SUBMITTED" },
+      where: {
+        id: attempt.id,
+        verdict: "REFINE",
+        artifactId: null,
+        promptRevision: "reserved-v2",
+        ...(phase === "begin" ? { generationStartedAt: null } : { errorCode: "RND_SUBMISSION_UNCERTAIN" }),
+      },
+      data: phase === "begin"
+        ? { generationStartedAt: now, errorCode: "RND_SUBMISSION_UNCERTAIN" }
+        : { submittedAt: now, errorCode: "RND_SUBMITTED" },
     });
     return changed.count === 1;
   });
+
   if (!committed) return NextResponse.json({ code: "RND_SUBMISSION_FENCE_REJECTED" }, { status: 409 });
-  return NextResponse.json({ ok: true, phase });
+  return NextResponse.json({
+    ok: true,
+    phase,
+    ...(phase === "quota_blocked" ? { status: "QUEUED", generationAttemptConsumed: false } : {}),
+  });
 }

@@ -34,8 +34,8 @@ function handler(file: string, baseline: boolean | string = false) {
     "@/lib/rnd/source-asset": { fetchRndSourceAsset: async () => ({ buffer: bytes, mimeType: "image/png" }) },
     "@/lib/rnd/blob-storage": { requireRndBlobToken: () => "local-stub-not-a-credential" },
     "@vercel/blob": { put: async () => ({ url: "https://blob-fixture.invalid/" + randomUUID() }), del: async () => undefined },
-    "@/lib/rnd/qa": { runRndQa: async () => { if (qaBarrier) await qaBarrier(); return { ...scores, verdict: "APPROVE" }; }, runRndFinalVerification: async () => ({ ...scores, verdict: "PASS" }) },
-    "@/lib/rnd/image-integrity": { passesRndHardIntegrityGate: (v: any) => v?.canvasMatch === true && v?.faceTexturePreservationPass === true, runRndImageIntegrityCheck: async () => ({ canvasMatch: true, faceTexturePreservationPass: true }) },
+    "@/lib/rnd/qa": { parseRndQaResult: (value: unknown) => value, parseRndFinalVerificationResult: (value: unknown) => value },
+    "@/lib/rnd/image-integrity": { passesRndHardIntegrityGate: (v: any) => v?.canvasMatch === true && v?.faceTexturePreservationPass === true, runRndImageIntegrityCheck: async () => { if (qaBarrier) await qaBarrier(); return { canvasMatch: true, faceTexturePreservationPass: true }; } },
     "@/lib/rnd/hindsight": { hindsightEnabled: () => false, recallRndHistory: async () => [], retainRndOutcome: async () => false },
     "@/lib/rnd/refinement-learning": { chooseRndRefinement: async (candidate: unknown) => ({ candidate, decision: "DETERMINISTIC_FALLBACK", evidenceIds: [] }) },
   };
@@ -141,7 +141,20 @@ async function run() {
     const assets = await Promise.all(uploads.map(r => r.json())); assert.equal(assets[0].artifactId, assets[1].artifactId);
     const report = handler("app/api/rnd/worker/report/route.ts").POST;
     qaBarrier = barrier();
-    const reportBody = { jobId: j.id, attemptNumber: 1, claimGeneration: j.claimGeneration, artifactId: assets[0].artifactId };
+    const localMetadata = (pass: "PRIMARY" | "FINAL_ADVERSARIAL") => ({
+      provider: "local-qwen3-vl", modelAlias: "Qwen3VL-8B-Instruct",
+      modelSha256: "67d1659bfe71b89d50b45a4ad1a9e5b997e5bb16ce5da66a6a6167abd569e9e2",
+      serverSha256: "cf71ce63369f729a212b61041ffee09ed110c8ee9ff5cc3ca0bdfb170ace5a52",
+      pass, latencyMs: 10, promptTokens: 1500, completionTokens: 120,
+      sourceSha256: checksum, generatedSha256: checksum, inputSha256: "b".repeat(64),
+      imageWidth: 1024, imageHeight: 800,
+    });
+    const reportBody = {
+      jobId: j.id, attemptNumber: 1, claimGeneration: j.claimGeneration, artifactId: assets[0].artifactId,
+      qa: { ...scores, verdict: "APPROVE" },
+      finalVerification: { ...scores, verdict: "PASS" },
+      localQa: { verificationMode: "same-model-second-pass", primary: localMetadata("PRIMARY"), final: localMetadata("FINAL_ADVERSARIAL") },
+    };
     const reports = await Promise.all([report(request(reportBody)), report(request(reportBody))]); qaBarrier = null;
     assert.deepEqual(reports.map(r => r.status).sort(), [200, 409]); assert.equal(await prisma.rnDAttempt.count({ where: { jobId: j.id } }), 1);
     assert.equal((await report(request(reportBody))).status, 409, "lost successful report response cannot cause a second transition");

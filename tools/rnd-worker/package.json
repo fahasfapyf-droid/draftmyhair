@@ -4,7 +4,10 @@
   "type": "module",
   "scripts": {
     "start": "node --env-file=.env --import ./vercel-bypass.ts --import tsx worker.ts",
-    "check": "tsc --noEmit"
+    "check": "tsc --noEmit",
+    "test:profiles": "node --import tsx --test profile-manager.test.ts gemini-page-quota.test.ts quota-blocked-submission.test.ts gemini-page.mock.test.ts local-hindsight.test.ts",
+    "test:local-qa": "node --import tsx --test local-qa.test.ts",
+    "test:runtime": "node --import tsx --test model-runtime-coordinator.test.ts"
   },
   "dependencies": {
     "playwright": "^1.55.0",

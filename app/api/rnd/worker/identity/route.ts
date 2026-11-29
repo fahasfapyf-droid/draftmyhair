@@ -6,7 +6,7 @@ export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
 
 const EXPECTED = {
-  branch: "rnd/agent-learning-deerflow-v1",
+  branch: "rnd/fresh-batch-preview-deploy",
   vercelUrlPattern: /^draftmyhair-[a-z0-9-]+-draftmyhair\.vercel\.app$/i,
   neonProjectId: "flat-block-22639366",
   neonBranchId: "br-summer-forest-b8qqkw44",
@@ -61,7 +61,7 @@ function noStoreJson(body: unknown, status = 200) {
 
 /**
  * One-time, read-only Preview diagnostic. It is intentionally restricted to
- * the Issue 71 R&D Preview branch and returns no connection string or secret.
+ * the fresh-batch R&D Preview branch and returns no connection string or secret.
  */
 export async function POST(request: Request) {
   const authResponse = requireRndWorker(request.headers.get("authorization"));

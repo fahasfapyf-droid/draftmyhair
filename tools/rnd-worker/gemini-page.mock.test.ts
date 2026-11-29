@@ -7,10 +7,10 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { transformSync } from "esbuild";
 import { chromium, type Browser, type Download, type Page } from "playwright";
-import { captureGeneratedImage, freshChat, GeminiCaptureError, GeminiConversationError, GeminiModelSelectionError, selectGemini4Neon,
+import { captureGeneratedImage, freshChat, GeminiCaptureError, GeminiConversationError, GeminiModelSelectionError, GeminiProfileExhaustedError, selectGemini4Neon,
   submitPrompt, verifyGemini4Neon, waitForGeneratedImage } from "./gemini-page.js";
 
-type Model = "3.1 Pro" | "4 Neon" | "Flash";
+type Model = "4 Neon" | "Flash";
 type Fixture = {
   initial?: Model;
   clickOutcome?: Model;
@@ -36,7 +36,7 @@ async function mount(page: Page, fixture: Fixture = {}) {
       root.replaceChildren();
       if (config.noPicker) return;
       const picker = document.createElement("button");
-      picker.textContent = current === "Flash" ? "Flash" : "Pro";
+      picker.textContent = current === "4 Neon" ? "Neon" : "Flash";
       picker.setAttribute("aria-label", "Open mode picker, currently " + picker.textContent);
       picker.onclick = () => {
         open = !open;
@@ -48,7 +48,7 @@ async function mount(page: Page, fixture: Fixture = {}) {
 
       const menu = document.createElement("gem-menu");
       menu.setAttribute("role", "menu");
-      const names = config.missing ? ["Flash", "3.1 Pro", "4 Neon Preview", "4 Ne0n"] : ["Flash", "3.1 Pro", "4 Neon"];
+      const names = config.missing ? ["Flash", "4 Neon Preview", "3x1 Pro"] : ["Flash", "4 Neon"];
       for (const name of names) {
         const row = document.createElement("gem-menu-item");
         row.setAttribute("role", config.description ? "menuitem" : "menuitemradio");
@@ -89,18 +89,21 @@ async function counters(page: Page) {
   }));
 }
 
-const workerSource = readFileSync(path.join(process.cwd(), "tools/rnd-worker/worker.ts"), "utf8");
+const workerPath = existsSync(path.join(process.cwd(), "worker.ts"))
+  ? path.join(process.cwd(), "worker.ts")
+  : path.join(process.cwd(), "tools/rnd-worker/worker.ts");
+const workerSource = readFileSync(workerPath, "utf8");
 const processSource = workerSource.slice(workerSource.indexOf("async function processJob("),
   workerSource.indexOf("async function launchGeminiSession("));
 const compiledProcess = transformSync(processSource, { loader: "ts" }).code;
 
 async function processWithMocks(page: Page, { revokeAfterUpload = false, duplicate = false, chatFails = false,
-  submissionFails = false, captureFails = false } = {}) {
+  submissionFails = false, captureFails = false, quotaExhausted = false } = {}) {
   const order: string[] = [];
   const prompt = "  Server-authoritative Italian Bob prompt.\nPreserve the image.  ";
   const hit = (value: string) => () => { order.push(value); };
   const deps = {
-    GeminiConversationError, GeminiModelSelectionError, path, OUTPUT_DIR: "mock-output", LEASE_HEARTBEAT_MS: 40_000,
+    GeminiConversationError, GeminiModelSelectionError, GeminiProfileExhaustedError, path, OUTPUT_DIR: "mock-output", LEASE_HEARTBEAT_MS: 40_000,
     console: { log() {}, error() {} },
     setInterval: () => 0, clearInterval: () => {},
     downloadSource: () => { order.push("download"); return "mock-source.png"; },
@@ -118,6 +121,7 @@ async function processWithMocks(page: Page, { revokeAfterUpload = false, duplica
     prepareGeminiSubmission: hit("verify-empty-conversation"),
     verifyGemini4Neon: async (p: Page) => { order.push("verify-before-dispatch"); await verifyGemini4Neon(p); },
     markGenerationStarted: hit("quota-mark"), classifyProfileError: () => null,
+    markProfileExhausted: async (profileId: string) => { order.push("profile-exhausted:" + profileId); },
     recordSubmission: (_job: unknown, phase: string) => { order.push(phase); },
     submitPrompt: (_page: Page, value: string) => {
       assert.equal(value, prompt);
@@ -125,12 +129,17 @@ async function processWithMocks(page: Page, { revokeAfterUpload = false, duplica
       if (submissionFails) throw new GeminiConversationError("Gemini did not verify the submitted prompt and its new assistant turn. [PROMPT_MISMATCH]");
       return { user: { dispose: async () => {} }, assistant: { dispose: async () => {} } };
     },
-    waitForGeneratedImage: () => "mock-image", captureGeneratedImage: () => {
+    waitForGeneratedImage: () => {
+      if (quotaExhausted) throw new GeminiProfileExhaustedError();
+      return "mock-image";
+    }, captureGeneratedImage: () => {
       order.push("capture");
       if (captureFails) throw new GeminiConversationError("mock capture association lost");
       return { filePath: "mock-output.png", checksum: "a".repeat(64) };
     },
     uploadArtifact: () => { order.push("artifact"); return "mock-artifact"; },
+    evaluateAndReportLocalQa: hit("report"), downloadArtifact: async () => ({ filePath: "mock-artifact.png", mimeType: "image/png" }),
+    ensureLocalGemmaRuntime: async () => {},
     reportWithRetry: hit("report"), reportWorkerStatus: async () => {}, release: async () => { order.push("release"); },
   };
   const run = new Function(...Object.keys(deps),
@@ -469,16 +478,11 @@ async function main() {
     await selectGemini4Neon(page);
     assert.deepEqual(await counters(page), { clicks: 0, opens: 1, menuVisible: false });
 
-    await mount(page, { initial: "3.1 Pro" });
-    await selectGemini4Neon(page);
-    assert.deepEqual(await counters(page), { clicks: 1, opens: 2, menuVisible: false },
-      "the obsolete 3.1 Pro selection must be switched to 4 Neon");
-
     await mount(page, { clickOutcome: "Flash" });
     await assert.rejects(selectGemini4Neon(page), /unambiguous selected state/);
     assert.equal((await counters(page)).clicks, 1);
 
-    await mount(page, { initial: "3.1 Pro", markSelected: false });
+    await mount(page, { initial: "4 Neon", markSelected: false });
     await assert.rejects(verifyGemini4Neon(page), /unambiguous selected state/);
 
     await mount(page, { missing: true });
@@ -500,6 +504,21 @@ async function main() {
       "download", "open", "ready", "fresh-chat", "select", "image-mode", "upload",
       "verify-before-dispatch", "verify-empty-conversation", "quota-mark", "begin", "submit", "submitted", "capture", "artifact", "report",
     ] });
+
+    await mount(page);
+    const quotaBlocked = await processWithMocks(page, { quotaExhausted: true });
+    assert.deepEqual(quotaBlocked, { outcome: "ROTATE", order: [
+      "download", "open", "ready", "fresh-chat", "select", "image-mode", "upload",
+      "verify-before-dispatch", "verify-empty-conversation", "quota-mark", "begin", "submit", "submitted",
+      "profile-exhausted:mock-profile", "quota_blocked",
+    ] });
+    assert.equal(quotaBlocked.order.includes("artifact"), false);
+    assert.equal(quotaBlocked.order.includes("report"), false);
+
+    const rotationStart = workerSource.indexOf('if (action === "ROTATE")');
+    const oneShotExit = workerSource.indexOf('RND_WORKER_ONCE enabled; the one-shot run is finished', rotationStart);
+    assert.ok(rotationStart >= 0 && oneShotExit > rotationStart, "one-shot exit must occur after quota rotation handling");
+    assert.match(workerSource.slice(rotationStart, oneShotExit), /continue;/, "one-shot worker must continue to reclaim the quota-blocked job on the alternate profile");
 
     await mount(page, { markSelected: false });
     assert.deepEqual(await processWithMocks(page), { outcome: "STOP", order: [

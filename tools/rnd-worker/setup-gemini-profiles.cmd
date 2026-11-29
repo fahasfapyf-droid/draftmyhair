@@ -18,12 +18,14 @@ if not exist "node_modules\.bin\tsx.cmd" (
   if errorlevel 1 exit /b 1
 )
 
-if not exist "profiles.json" (
-  echo Creating local Gemini profile registry from profiles.example.json...
-  copy /Y "profiles.example.json" "profiles.json" >nul
+if not exist ".env" (
+  echo ERROR: tools\rnd-worker\.env is missing.
+  echo The linker must load the same effective profile registry as the worker.
+  exit /b 1
 )
 
-call npx tsx link-gemini-profiles.ts
+echo Using the effective profile registry selected by RND_GEMINI_PROFILES_FILE in .env.
+call node --env-file=.env --import tsx link-gemini-profiles.ts %*
 set EXIT_CODE=%ERRORLEVEL%
 
 echo.

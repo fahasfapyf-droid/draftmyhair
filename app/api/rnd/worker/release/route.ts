@@ -3,6 +3,7 @@ import { NextResponse } from "next/server";
 import { prisma } from "@/lib/prisma";
 import { requireRndWorker } from "@/lib/rnd/worker-auth";
 import { parseRndClaimGeneration } from "@/lib/rnd/report-lease-fence";
+import { checkRndWorkerJobScope } from "@/lib/rnd/worker-job-scope";
 
 export const runtime = "nodejs";
 
@@ -17,6 +18,8 @@ export async function POST(request: Request) {
   if (!jobId || !workerId || !claimGeneration) {
     return NextResponse.json({ error: "jobId, x-rnd-worker-id and a valid claimGeneration are required" }, { status: 400 });
   }
+  const scope = checkRndWorkerJobScope(jobId);
+  if (!scope.ok) return NextResponse.json({ code: scope.code }, { status: scope.status });
 
   const globalBudget = configuredGenerationBudget();
   const result = await prisma.$transaction(async (tx) => {

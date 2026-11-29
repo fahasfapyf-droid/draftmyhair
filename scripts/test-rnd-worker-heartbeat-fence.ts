@@ -33,6 +33,7 @@ function loadHeartbeat(filename: string, dependencies: Record<string, unknown> =
         authorization === "Bearer fixture" ? null : new Response(null, { status: 401 }),
       RND_WORKER_LEASE_SECONDS: 120,
     },
+    "@/lib/rnd/worker-job-scope": { checkRndWorkerJobScope: () => ({ ok: true }) },
     ...dependencies,
   };
   const mockRequire = (name: string) => {

@@ -1,20 +1,21 @@
 import { generationBudget, infrastructureRetryable, infrastructureBackoff, MAX_TARGETED_REFINEMENTS, MAX_INFRASTRUCTURE_RETRIES as MAX_RND_INFRASTRUCTURE_RETRIES } from "@/lib/rnd/retry-policy";
-import { chooseRndRefinement } from "@/lib/rnd/refinement-learning";
 import { NextResponse } from "next/server";
 import { createHash } from "node:crypto";
 import { prisma } from "@/lib/prisma";
 import { requireRndWorker } from "@/lib/rnd/worker-auth";
 import { requireRndBlobToken } from "@/lib/rnd/blob-storage";
 import { fetchRndSourceAsset } from "@/lib/rnd/source-asset";
-import { runRndFinalVerification, runRndQa } from "@/lib/rnd/qa";
+import { parseRndFinalVerificationResult, parseRndQaResult } from "@/lib/rnd/qa";
 import { buildRndPrompt } from "@/lib/rnd/prompt";
-import { hindsightEnabled, recallRndHistoryDetailed, retainRndOutcome } from "@/lib/rnd/hindsight";
 import { passesRndHardIntegrityGate, runRndImageIntegrityCheck } from "@/lib/rnd/image-integrity";
 import { passesRndCombinedHardGate } from "@/lib/rnd/qa-hard-gate";
 import { fenceRndReportLease, hasValidRndLeaseExpiry, validateRndClaimGeneration } from "@/lib/rnd/report-lease-fence";
+import { checkRndWorkerJobScope } from "@/lib/rnd/worker-job-scope";
 
 export const runtime = "nodejs";
-const QA_TIMEOUT_MS = 120_000;
+const LOCAL_QWEN_MODEL_ALIAS = "Qwen3VL-8B-Instruct";
+const LOCAL_QWEN_MODEL_SHA256 = "67d1659bfe71b89d50b45a4ad1a9e5b997e5bb16ce5da66a6a6167abd569e9e2";
+const LOCAL_LLAMA_SERVER_SHA256 = "cf71ce63369f729a212b61041ffee09ed110c8ee9ff5cc3ca0bdfb170ace5a52";
 
 type ReportBody = {
   jobId?: unknown;
@@ -26,6 +27,10 @@ type ReportBody = {
   generationCompletedAt?: unknown;
   claimGeneration?: unknown;
   artifactId?: unknown;
+  qa?: unknown;
+  finalVerification?: unknown;
+  localQa?: unknown;
+  qaError?: unknown;
   errorCode?: unknown;
   errorMessage?: unknown;
   requeueFailed?: unknown;
@@ -69,6 +74,59 @@ async function fetchPrivateArtifact(blobUrl: string, mimeType: string, checksum:
   return { buffer, mimeType };
 }
 
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return Boolean(value && typeof value === "object" && !Array.isArray(value));
+}
+
+function localQaFailure(value: unknown) {
+  if (value === undefined || value === null) return null;
+  if (!isRecord(value) ||
+      !["RND_LOCAL_QA_INFRASTRUCTURE", "RND_LOCAL_QA_INVALID_RESPONSE"].includes(String(value.code))) {
+    return new Error("RND_LOCAL_QA_INVALID_RESPONSE: worker supplied an invalid local-QA failure record.");
+  }
+  const message = typeof value.message === "string" ? value.message.trim().slice(0, 600) : "Local visual QA did not complete.";
+  return new Error(String(value.code) + ": " + message);
+}
+
+function validateLocalQaMetadata(
+  value: unknown,
+  expectedPass: "PRIMARY" | "FINAL_ADVERSARIAL",
+  sourceBuffer: Buffer,
+  generatedBuffer: Buffer,
+) {
+  if (!isRecord(value)) throw new Error("RND_LOCAL_QA_INVALID_RESPONSE: local model provenance is missing.");
+  const sha256 = (buffer: Buffer) => createHash("sha256").update(buffer).digest("hex");
+  const tokenCount = (item: unknown) => item === null || (typeof item === "number" && Number.isInteger(item) && item >= 0 && item <= 100_000);
+  if (value.provider !== "local-qwen3-vl" ||
+      value.modelAlias !== LOCAL_QWEN_MODEL_ALIAS ||
+      value.modelSha256 !== LOCAL_QWEN_MODEL_SHA256 ||
+      value.serverSha256 !== LOCAL_LLAMA_SERVER_SHA256 ||
+      value.pass !== expectedPass ||
+      typeof value.latencyMs !== "number" || !Number.isFinite(value.latencyMs) || value.latencyMs < 0 || value.latencyMs > 120_000 ||
+      !tokenCount(value.promptTokens) || !tokenCount(value.completionTokens) ||
+      typeof value.sourceSha256 !== "string" || value.sourceSha256 !== sha256(sourceBuffer) ||
+      typeof value.generatedSha256 !== "string" || value.generatedSha256 !== sha256(generatedBuffer) ||
+      typeof value.inputSha256 !== "string" || !/^[a-f0-9]{64}$/.test(value.inputSha256) ||
+      value.imageWidth !== 1024 || value.imageHeight !== 800) {
+    throw new Error("RND_LOCAL_QA_INVALID_RESPONSE: local model provenance or image-input binding is invalid.");
+  }
+  return {
+    provider: "local-qwen3-vl",
+    modelAlias: LOCAL_QWEN_MODEL_ALIAS,
+    modelSha256: LOCAL_QWEN_MODEL_SHA256,
+    serverSha256: LOCAL_LLAMA_SERVER_SHA256,
+    pass: expectedPass,
+    latencyMs: value.latencyMs,
+    promptTokens: value.promptTokens as number | null,
+    completionTokens: value.completionTokens as number | null,
+    sourceSha256: value.sourceSha256,
+    generatedSha256: value.generatedSha256,
+    inputSha256: value.inputSha256,
+    imageWidth: 1024,
+    imageHeight: 800,
+  };
+}
+
 export async function POST(request: Request) {
   const authResponse = requireRndWorker(request.headers.get("authorization"));
   if (authResponse) return authResponse;
@@ -82,6 +140,8 @@ export async function POST(request: Request) {
   if (!jobId || !attemptNumber || attemptNumber < 1 || !workerId) {
     return NextResponse.json({ error: "jobId, attemptNumber and x-rnd-worker-id are required" }, { status: 400 });
   }
+  const scope = checkRndWorkerJobScope(jobId);
+  if (!scope.ok) return NextResponse.json({ code: scope.code }, { status: scope.status });
 
   let generationStartedAt = dateOrNull(body.generationStartedAt);
   let generationCompletedAt = dateOrNull(body.generationCompletedAt);
@@ -129,7 +189,7 @@ export async function POST(request: Request) {
   }
   const reservation = await prisma.rnDAttempt.findUnique({
     where: { jobId_attemptNumber: { jobId, attemptNumber } },
-    select: { id: true, submittedAt: true, artifactId: true, verdict: true, generationStartedAt: true, generationCompletedAt: true, errorCode: true, promptRevision: true },
+    select: { id: true, submittedAt: true, artifactId: true, verdict: true, generationStartedAt: true, generationCompletedAt: true, errorCode: true, promptRevision: true, qaJson: true },
   });
   if (!reservation) return NextResponse.json({ error: "Attempt reservation not found" }, { status: 409 });
   if (reservation.promptRevision !== "reserved-v2") return NextResponse.json({ code: "RND_SUBMISSION_REQUIRES_RECONCILIATION" }, { status: 409 });
@@ -160,7 +220,7 @@ export async function POST(request: Request) {
       return true;
     });
     if (!committed) return NextResponse.json({ error: "Job lease changed before report commit" }, { status: 409 });
-    return NextResponse.json({ ok: true, jobId, attemptNumber, status: "FAILED", code, maxAttempts: generationBudget(job.maxGenerationAttempts) });
+    return NextResponse.json({ ok: true, jobId, attemptId: reservation.id, attemptNumber, status: "FAILED", action: "FAILED", code, maxAttempts: generationBudget(job.maxGenerationAttempts) });
   }
   if (reservation.artifactId && reservation.artifactId !== artifactId) return NextResponse.json({ error: "Artifact does not belong to this R&D attempt" }, { status: 409 });
 
@@ -190,26 +250,6 @@ export async function POST(request: Request) {
       return attempt;
     });
     if (!result) return NextResponse.json({ error: "Job lease changed before report commit" }, { status: 409 });
-    await retainRndOutcome({
-      jobId,
-      attemptId: result.id,
-      attemptNumber,
-      targetKey: job.target.targetKey,
-      hairstyleId: job.target.hairstyleId,
-      prompt,
-      verdict: "FAILED",
-      overallScore: null,
-      identityScore: null,
-      styleAccuracy: null,
-      rootIntegration: null,
-      lightingConsistency: null,
-      hairOnly: null,
-      artifacts: null,
-      refinement: null,
-      refinementApplied: false,
-      failureCode: errorCode,
-      failureMessage: errorMessage,
-    });
     return NextResponse.json({
       ok: true,
       jobId,
@@ -247,17 +287,22 @@ export async function POST(request: Request) {
   let qa;
   let finalVerification = null;
   let imageIntegrity = null;
+  let localQa = null;
   try {
+    const workerQaFailure = localQaFailure(body.qaError);
+    if (workerQaFailure) throw workerQaFailure;
+
     const [source, generated] = await Promise.all([
       fetchRndSourceAsset(job.target.sourceAsset, request.url, request.headers.get("x-vercel-protection-bypass")),
       fetchPrivateArtifact(artifact.blobUrl, artifact.mimeType, artifact.checksum, artifact.fileSize),
     ]);
     imageIntegrity = await runRndImageIntegrityCheck(source.buffer, generated.buffer);
-    qa = await Promise.race([
-      runRndQa(source.buffer, source.mimeType, generated.buffer, generated.mimeType, prompt),
-      new Promise<never>((_, reject) => setTimeout(() => reject(new Error("Automated QA timed out.")), QA_TIMEOUT_MS)),
-    ]);
+    qa = parseRndQaResult(body.qa);
 
+    if (!isRecord(body.localQa) || body.localQa.verificationMode !== "same-model-second-pass") {
+      throw new Error("RND_LOCAL_QA_INVALID_RESPONSE: local QA provenance or second-pass mode is missing.");
+    }
+    const primaryMetadata = validateLocalQaMetadata(body.localQa.primary, "PRIMARY", source.buffer, generated.buffer);
     const firstGatePass =
       qa.verdict === "APPROVE" &&
       qa.overall >= 9.5 &&
@@ -268,12 +313,26 @@ export async function POST(request: Request) {
       qa.hairOnly === "PASS" &&
       qa.artifacts === "NONE";
 
+    let finalMetadata = null;
     if (firstGatePass) {
-      finalVerification = await Promise.race([
-        runRndFinalVerification(source.buffer, source.mimeType, generated.buffer, generated.mimeType, prompt),
-        new Promise<never>((_, reject) => setTimeout(() => reject(new Error("Final verification timed out.")), QA_TIMEOUT_MS)),
-      ]);
+      finalVerification = parseRndFinalVerificationResult(body.finalVerification);
+      finalMetadata = validateLocalQaMetadata(body.localQa.final, "FINAL_ADVERSARIAL", source.buffer, generated.buffer);
+      if (finalMetadata.inputSha256 !== primaryMetadata.inputSha256) {
+        throw new Error("RND_LOCAL_QA_INVALID_RESPONSE: primary and final passes did not use the same comparison image.");
+      }
+    } else if (body.finalVerification != null || body.localQa.final != null) {
+      throw new Error("RND_LOCAL_QA_INVALID_RESPONSE: final verification must run only after the primary 9.5 gate passes.");
     }
+
+    localQa = {
+      provider: "local-qwen3-vl",
+      modelAlias: LOCAL_QWEN_MODEL_ALIAS,
+      modelSha256: LOCAL_QWEN_MODEL_SHA256,
+      serverSha256: LOCAL_LLAMA_SERVER_SHA256,
+      verificationMode: "same-model-second-pass",
+      primary: primaryMetadata,
+      final: finalMetadata,
+    };
   } catch (error) {
     const retryableInfrastructureFailure = infrastructureRetryable(error);
     if (retryableInfrastructureFailure) {
@@ -341,10 +400,10 @@ export async function POST(request: Request) {
       });
       if (!committed) return NextResponse.json({ error: "Job lease changed before report commit" }, { status: 409 });
       if (committed.exhausted) {
-        await retainRndOutcome({ jobId, attemptId: reservation.id, attemptNumber, targetKey: job.target.targetKey, hairstyleId: job.target.hairstyleId, prompt, verdict: "FAILED", overallScore: null, identityScore: null, styleAccuracy: null, rootIntegration: null, lightingConsistency: null, hairOnly: null, artifacts: null, refinement: null, refinementApplied: false, failureCode: "RND_INFRASTRUCTURE_RETRY_LIMIT" });
         return NextResponse.json({
           ok: true,
           jobId,
+          attemptId: reservation.id,
           attemptNumber,
           status: "FAILED",
           action: "INFRASTRUCTURE_RETRY_LIMIT_REACHED",
@@ -371,9 +430,7 @@ export async function POST(request: Request) {
       return true;
     });
     if (!committed) return NextResponse.json({ error: "Job lease changed before report commit" }, { status: 409 });
-    await retainRndOutcome({ jobId, attemptId: reservation.id, attemptNumber, targetKey: job.target.targetKey, hairstyleId: job.target.hairstyleId, prompt,
-      verdict: "FAILED", overallScore: null, identityScore: null, styleAccuracy: null, rootIntegration: null, lightingConsistency: null, hairOnly: null, artifacts: null, refinement: null, refinementApplied: false, failureCode: "RND_QA_TERMINAL" });
-    return NextResponse.json({ ok: true, status: "FAILED", code: "RND_QA_TERMINAL" });
+    return NextResponse.json({ ok: true, jobId, attemptId: reservation.id, status: "FAILED", action: "FAILED", code: "RND_QA_TERMINAL" });
   }
 
   const hardPass = passesRndCombinedHardGate({
@@ -413,22 +470,13 @@ export async function POST(request: Request) {
       (qa.hairOnly === "FAIL" && previousAttempt?.overallScore !== null)
     );
 
-  // Recall AFTER independent current-image scoring, using the actual defect.
-  const hindsightRecall = !hardPass ? await recallRndHistoryDetailed([
-    "Draft My Hair historical hairstyle R&D evidence.",
-    "Hairstyle first:", job.target.hairstyleId ?? "unknown",
-    "Observed QA defect:", rawRefinement ?? qa.reason,
-    "Retrieve comparable successful and failed refinements, identity preservation, hair-only integrity, root integration, and style accuracy.",
-    "Exact target key:", job.target.targetKey,
-    "Historical records are contextual references only. Current QA and all protected-region requirements remain authoritative."
-  ].join(" ").slice(0,2400), {
-    targetKey: job.target.targetKey,
-    hairstyleId: job.target.hairstyleId,
-  }) : { evidence: [], status: "skipped_pass" as const, httpStatus: null };
-  const hindsightHistory = hindsightRecall.evidence;
   const qaWithMemory = {
     ...qa,
-    learning: { decision: "DETERMINISTIC_FALLBACK", evidenceIds: hindsightHistory.map(item => item.id) },
+    localQa,
+    learning: { decision: "LOCAL_GEMMA_PENDING", evidenceIds: [] as string[] },
+    promptOptimization: reservation.qaJson && typeof reservation.qaJson === "object" && !Array.isArray(reservation.qaJson)
+      ? (reservation.qaJson as Record<string, unknown>).promptOptimization ?? null
+      : null,
     imageIntegrity,
     finalVerification: finalVerification
       ? {
@@ -444,13 +492,6 @@ export async function POST(request: Request) {
           refinement: finalVerification.refinement,
         }
       : null,
-    hindsight: {
-      enabled: hindsightEnabled(),
-      status: hindsightRecall.status,
-      httpStatus: hindsightRecall.httpStatus,
-      recalledCount: hindsightHistory.length,
-      recalled: hindsightHistory,
-    },
     adaptiveRefinement: {
       previousAttemptNumber: previousAttempt?.attemptNumber ?? null,
       sameRefinementAsPrevious,
@@ -459,18 +500,19 @@ export async function POST(request: Request) {
       stoppedIneffectiveRefinement: Boolean(repeatedIneffectiveRefinement),
     },
   };
-
   // Do not repeat an ineffective correction or resample indefinitely.
   const refinementCandidate = repeatedIneffectiveRefinement ? null : rawRefinement;
-  const learned = await chooseRndRefinement(refinementCandidate, hindsightHistory);
-  qaWithMemory.learning = { decision: learned.decision, evidenceIds: learned.evidenceIds };
-  const refinementBuild = learned.candidate
-    ? await buildRndPrompt({ prompt, refinement: learned.candidate })
+  const refinementBuild = refinementCandidate
+    ? await buildRndPrompt({ prompt, refinement: refinementCandidate })
     : null;
   const refinementApplied = refinementBuild
     ? "refinementApplied" in refinementBuild.diagnostics && refinementBuild.diagnostics.refinementApplied
     : false;
-  const refinement = refinementApplied ? learned.candidate : null;
+  const refinement = refinementApplied ? refinementCandidate : null;
+  qaWithMemory.learning = {
+    decision: refinementApplied ? "LOCAL_GEMMA_PENDING" : "STOP",
+    evidenceIds: [],
+  };
 
   const finalResult = await prisma.$transaction(async (tx) => {
     if (!(await fenceRndReportLease(tx, reportFence))) return null;
@@ -586,61 +628,13 @@ export async function POST(request: Request) {
       return b.attemptNumber - a.attemptNumber;
     })[0] ?? null;
 
-  const finalAttempt = await prisma.rnDAttempt.findUnique({
-    where: { jobId_attemptNumber: { jobId, attemptNumber } },
-    select: { id: true },
-  });
-  const hindsightRetention = finalAttempt
-    ? await retainRndOutcome({
-        jobId,
-        attemptId: finalAttempt.id,
-        attemptNumber,
-        targetKey: job.target.targetKey,
-        hairstyleId: job.target.hairstyleId,
-        prompt,
-        verdict: finalResult.action === "HUMAN_APPROVAL" ? "HUMAN_APPROVAL" : finalResult.action,
-        overallScore: Number(qa.overall),
-        identityScore: Number(qa.identity),
-        styleAccuracy: Number(qa.styleAccuracy),
-        rootIntegration: Number(qa.rootIntegration),
-        lightingConsistency: Number(qa.lightingConsistency),
-        hairOnly: qa.hairOnly,
-        artifacts: qa.artifacts,
-        refinement: rawRefinement,
-        refinementApplied,
-        finalVerification: finalVerification ? {
-          verdict: finalVerification.verdict,
-          overall: finalVerification.overall,
-          identity: finalVerification.identity,
-          styleAccuracy: finalVerification.styleAccuracy,
-          rootIntegration: finalVerification.rootIntegration,
-          lightingConsistency: finalVerification.lightingConsistency,
-          hairOnly: finalVerification.hairOnly,
-          artifacts: finalVerification.artifacts,
-        } : null,
-        imageIntegrity: imageIntegrity ? {
-          canvasMatch: imageIntegrity.canvasMatch,
-          faceTexturePreservationPass: imageIntegrity.faceTexturePreservationPass,
-        } : null,
-      })
-    : null;
-  const qaWithRetention = {
-    ...qaWithMemory,
-    hindsight: { ...qaWithMemory.hindsight, retention: hindsightRetention },
-  };
-  if (finalAttempt) {
-    try {
-      await prisma.rnDAttempt.update({ where: { id: finalAttempt.id }, data: { qaJson: qaWithRetention } });
-    } catch (error) {
-      console.warn("Hindsight retention status could not be persisted to the R&D attempt.", error instanceof Error ? error.name : "UnknownError");
-    }
-  }
-
   return NextResponse.json({
     ok: true,
+    attemptId: reservation.id,
+    refinementApplied,
     job: finalResult.job,
     action: finalResult.action,
-    qa: qaWithRetention,
+    qa: qaWithMemory,
     bestCandidate: bestAttempt
       ? {
           attemptId: bestAttempt.id,

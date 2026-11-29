@@ -4,6 +4,7 @@ import { readFileSync } from "node:fs";
 import { createHash } from "node:crypto";
 import { transform } from "esbuild";
 import * as budget from "../lib/rnd/retry-policy";
+import * as workerJobScope from "../lib/rnd/worker-job-scope";
 import { passesRndCombinedHardGate } from "../lib/rnd/qa-hard-gate";
 import { passesRndHardIntegrityGate } from "../lib/rnd/image-integrity";
 
@@ -63,14 +64,14 @@ async function route(file: string, extra: Record<string, unknown> = {}) {
     "node:crypto": { createHash },
     "next/server": { NextResponse: { json: (v: unknown, init?: ResponseInit) => Response.json(v, init) } },
     "@/lib/prisma": { prisma }, "@/lib/rnd/retry-policy": budget,
+    "@/lib/rnd/worker-job-scope": workerJobScope,
     "@/lib/rnd/worker-auth": { requireRndWorker: () => null, MAX_RND_INFRASTRUCTURE_RETRIES: 3, RND_WORKER_LEASE_SECONDS: 120, RND_WORKER_PROTOCOL_VERSION: "2" },
     "@/lib/rnd/artifact-checksums": { readPriorRndArtifactChecksums: async () => [] },
     "@/lib/rnd/report-lease-fence": { fenceRndReportLease: async () => fence, hasValidRndLeaseExpiry: () => true,
       validateRndClaimGeneration: () => ({ status: "valid", generation: now }), parseRndClaimGeneration: () => now },
     "@/lib/rnd/blob-storage": { requireRndBlobToken: () => "fixture-only" },
     "@/lib/rnd/source-asset": { fetchRndSourceAsset: async () => ({ buffer: Buffer.from("s"), mimeType: "image/png" }) },
-    "@/lib/rnd/qa": { runRndQa: async (...args: any[]) => { assert.equal(args.length, 5, "no memory enters primary QA"); if (providerFailure) throw new Error(providerFailure); return good; },
-      runRndFinalVerification: async (...args: any[]) => { assert.equal(args.length, 5, "no memory enters final QA"); return { ...good, verdict: pass ? "PASS" : "REJECT" }; } },
+    "@/lib/rnd/qa": { parseRndQaResult: (value: unknown) => value, parseRndFinalVerificationResult: (value: unknown) => value },
     "@/lib/rnd/image-integrity": { passesRndHardIntegrityGate, runRndImageIntegrityCheck: async () => ({ canvasMatch: true, faceTexturePreservationPass: true }) },
     "@/lib/rnd/qa-hard-gate": { passesRndCombinedHardGate },
     "@/lib/rnd/prompt": { buildRndPrompt: async ({ prompt, refinement }: any) => ({ prompt: prompt + (refinement ? "\nSafe refinement" : ""), diagnostics: { refinementApplied: Boolean(refinement) } }) },
@@ -89,7 +90,23 @@ async function route(file: string, extra: Record<string, unknown> = {}) {
 function req(body: unknown = {}) { return new Request("https://fixture.invalid/api/rnd/worker", { method: "POST", headers: {
   "content-type": "application/json", "x-rnd-worker-id": "worker", "x-rnd-worker-protocol": "2",
 }, body: JSON.stringify(body) }); }
-const reportRequest = (extra: object = {}) => req({ jobId: "job", attemptNumber: state.attempt.attemptNumber, claimGeneration: now.toISOString(), artifactId: "artifact", ...extra });
+const sourceHash = createHash("sha256").update(Buffer.from("s")).digest("hex");
+const generatedHash = createHash("sha256").update(generatedBytes).digest("hex");
+const localMetadata = (pass: "PRIMARY" | "FINAL_ADVERSARIAL") => ({
+  provider: "local-qwen3-vl", modelAlias: "Qwen3VL-8B-Instruct",
+  modelSha256: "67d1659bfe71b89d50b45a4ad1a9e5b997e5bb16ce5da66a6a6167abd569e9e2",
+  serverSha256: "cf71ce63369f729a212b61041ffee09ed110c8ee9ff5cc3ca0bdfb170ace5a52",
+  pass, latencyMs: 10, promptTokens: 1500, completionTokens: 120,
+  sourceSha256: sourceHash, generatedSha256: generatedHash, inputSha256: "a".repeat(64),
+  imageWidth: 1024, imageHeight: 800,
+});
+const reportRequest = (extra: object = {}) => req({
+  jobId: "job", attemptNumber: state.attempt.attemptNumber, claimGeneration: now.toISOString(), artifactId: "artifact",
+  qa: good, finalVerification: { ...good, verdict: pass ? "PASS" : "REJECT" },
+  localQa: { verificationMode: "same-model-second-pass", primary: localMetadata("PRIMARY"), final: localMetadata("FINAL_ADVERSARIAL") },
+  ...(providerFailure ? { qaError: { code: "RND_LOCAL_QA_INFRASTRUCTURE", message: providerFailure } } : {}),
+  ...extra,
+});
 
 async function main() {
   const originalFetch = globalThis.fetch;
@@ -138,9 +155,9 @@ async function main() {
       assert.equal(state.job.attemptCount, count <= 3 ? 0 : 1);
       assert.equal(state.attempt.artifactId, "artifact"); assert.equal(reservations, 0);
     }
-    assert.equal(state.job.failureCode, "RND_INFRASTRUCTURE_RETRY_LIMIT"); assert.equal(state.target.status, "FAILED"); assert.equal(retained, 1);
+    assert.equal(state.job.failureCode, "RND_INFRASTRUCTURE_RETRY_LIMIT"); assert.equal(state.target.status, "FAILED"); assert.equal(retained, 0, "server route does not retain Hindsight; the Windows worker does that after a successful report");
     reset(1); providerFailure = "HTTP 401 private provider information";
-    assert.equal((await report(reportRequest())).status, 200); assert.equal(state.job.failureCode, "RND_QA_TERMINAL"); assert.equal(state.job.status, "FAILED"); assert.equal(retained, 1);
+    assert.equal((await report(reportRequest())).status, 200); assert.equal(state.job.failureCode, "RND_QA_TERMINAL"); assert.equal(state.job.status, "FAILED"); assert.equal(retained, 0);
     reset(1); fence = false; providerFailure = "HTTP 503";
     assert.equal((await report(reportRequest())).status, 409); assert.equal(state.job.infrastructureRetryCount, 0, "stale report cannot consume retry budget");
     reset(1);
