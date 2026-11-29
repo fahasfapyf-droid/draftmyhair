@@ -128,7 +128,7 @@ export async function GET() {
     }),
     prisma.rnDAttempt.findUnique({
       where: { jobId_attemptNumber: { jobId: JOB_ID, attemptNumber: 1 } },
-      select: { artifactId: true },
+      select: { artifactId: true, verdict: true },
     }),
   ]);
 
@@ -145,6 +145,7 @@ export async function GET() {
     source.fileSize !== EXPECTED.source.size ||
     source.checksum !== EXPECTED.source.checksum ||
     !outputAttempt ||
+    outputAttempt.verdict !== "HUMAN_APPROVAL" ||
     outputAttempt.artifactId !== EXPECTED.output.id
   ) {
     return unavailable();
@@ -178,16 +179,16 @@ export async function GET() {
     const html = [
       "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\">",
       '<meta name="viewport" content="width=device-width, initial-scale=1">',
-      "<title>DMH — E2E Identity Comparison</title>",
+      "<title>DMH ΓÇö E2E Identity Comparison</title>",
       "<style>*{box-sizing:border-box}body{margin:0;padding:24px;background:#111;color:#f5f5f5;font:14px system-ui,sans-serif}header{max-width:1500px;margin:0 auto 20px}h1{font-size:20px;margin:0 0 6px}p{margin:0;color:#bbb}main{max-width:1500px;margin:auto;display:grid;grid-template-columns:1fr 1fr;gap:20px}figure{margin:0;background:#202020;border:1px solid #444;border-radius:10px;padding:12px;min-width:0}figcaption{font-weight:650;margin:0 0 10px}img{display:block;width:100%;height:auto;max-height:calc(100vh - 125px);object-fit:contain;background:#000}footer{max-width:1500px;margin:18px auto 0;color:#aaa;font-size:12px}@media(max-width:760px){body{padding:12px}main{grid-template-columns:1fr}img{max-height:none}}</style>",
-      "</head><body><header><h1>Same source, generated hairstyle — direct comparison</h1><p>Exact E2E job: ",
+      "</head><body><header><h1>Same source, generated hairstyle ΓÇö direct comparison</h1><p>Exact E2E job: ",
       JOB_ID,
-      " · Attempt 1 · Both private assets passed SHA-256 and size verification.</p></header><main>",
+      " ┬╖ Attempt 1 ┬╖ Both private assets passed SHA-256 and size verification.</p></header><main>",
       '<figure><figcaption>Original source photograph</figcaption><img alt="Original source photograph" src="',
       sourceData,
       '"></figure><figure><figcaption>Generated Italian Bob</figcaption><img alt="Generated Italian Bob result" src="',
       outputData,
-      '"></figure></main><footer>Authenticated administrator review · Preview only · No public Blob URLs · No-store response</footer></body></html>',
+      '"></figure></main><footer>Authenticated administrator review ┬╖ Preview only ┬╖ No public Blob URLs ┬╖ No-store response</footer></body></html>',
     ].join("");
 
     return new NextResponse(html, {
