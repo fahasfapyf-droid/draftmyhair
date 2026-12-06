@@ -9,6 +9,7 @@ export const runtime = "nodejs";
 export { POST } from "./review/route";
 
 export async function GET(request: Request) {
+  if (process.env.VERCEL_GIT_COMMIT_REF === "rnd/isolated-italian-bob-pilot") return Response.json({code:"RND_PILOT_ROUTE_LOCKED"},{status:409});
   const unauthorized = requireRndWorker(request.headers.get("authorization"));
   if (unauthorized) return unauthorized;
 

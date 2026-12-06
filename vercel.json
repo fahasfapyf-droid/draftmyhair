@@ -1,9 +1,4 @@
 {
-  "git": {
-    "deploymentEnabled": {
-      "rnd/isolated-italian-bob-pilot": false
-    }
-  },
   "crons": [
     {
       "path": "/api/cron/recover-generations",

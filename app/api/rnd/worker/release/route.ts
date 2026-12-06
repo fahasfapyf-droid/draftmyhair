@@ -10,6 +10,10 @@ export const runtime = "nodejs";
 export async function POST(request: Request) {
   const authResponse = requireRndWorker(request.headers.get("authorization"));
   if (authResponse) return authResponse;
+  if (process.env.VERCEL_GIT_COMMIT_REF === "rnd/isolated-italian-bob-pilot") {
+    const gate = await (await import("@/lib/rnd/pilot-route-gate.local")).pilotWorkerGate(request, false);
+    if (gate) return gate;
+  }
 
   const body = await request.json().catch(() => null);
   const jobId = typeof body?.jobId === "string" ? body.jobId : null;

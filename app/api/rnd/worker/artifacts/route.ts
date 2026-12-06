@@ -14,6 +14,10 @@ const MAX_ARTIFACT_BYTES = 15 * 1024 * 1024;
 export async function POST(request: Request) {
   const authResponse = requireRndWorker(request.headers.get("authorization"));
   if (authResponse) return authResponse;
+  if (process.env.VERCEL_GIT_COMMIT_REF === "rnd/isolated-italian-bob-pilot") {
+    const gate = await (await import("@/lib/rnd/pilot-route-gate.local")).pilotWorkerGate(request, false);
+    if (gate) return gate;
+  }
   if (request.headers.has("x-rnd-transport")) {
     const { workerTransport } = await import("@/lib/rnd/transport-api");
     return workerTransport(request, "artifacts");
@@ -63,8 +67,9 @@ export async function POST(request: Request) {
   }
   const extension = file.type === "image/jpeg" ? "jpg" : file.type === "image/webp" ? "webp" : "png";
   // Unique object key prevents a stale upload from overwriting an earlier artifact.
-  const storageKey = `rnd/attempts/${jobId}/${attemptNumber}-${checksum}-${randomUUID()}.${extension}`;
-  const blob = await put(storageKey, buffer, { access: "private", addRandomSuffix: false, contentType: file.type, token: requireRndBlobToken() });
+  const pilotBlob = process.env.VERCEL_GIT_COMMIT_REF === "rnd/isolated-italian-bob-pilot" ? await (await import("@/lib/rnd/pilot-storage.local")).writePilotPrivateArtifact(buffer,file.type) : null;
+  const storageKey = pilotBlob?.storageKey ?? `rnd/attempts/${jobId}/${attemptNumber}-${checksum}-${randomUUID()}.${extension}`;
+  const blob = pilotBlob ? {url:pilotBlob.blobUrl} : await put(storageKey, buffer, { access: "private", addRandomSuffix: false, contentType: file.type, token: requireRndBlobToken() });
 
   // An exception may leave the commit outcome unknown. Preserve the object for reconciliation.
   const result = await prisma.$transaction(async (tx) => {
@@ -93,7 +98,8 @@ export async function POST(request: Request) {
     return { asset, reused: false };
   });
   if (!result || "code" in result || result.reused) {
-    await del(blob.url, { token: requireRndBlobToken() }).catch(() => undefined);
+    // Pilot objects with ambiguous commit outcome are retained for reconciliation.
+    if (!pilotBlob) await del(blob.url, { token: requireRndBlobToken() }).catch(() => undefined);
     if (!result) return NextResponse.json({ error: "Job lease or claim generation changed before upload commit" }, { status: 409 });
     if ("code" in result) return NextResponse.json({ code: result.code }, { status: 409 });
   }
@@ -104,6 +110,10 @@ export async function POST(request: Request) {
 export async function GET(request: Request) {
   const authResponse = requireRndWorker(request.headers.get("authorization"));
   if (authResponse) return authResponse;
+  if (process.env.VERCEL_GIT_COMMIT_REF === "rnd/isolated-italian-bob-pilot") {
+    const gate = await (await import("@/lib/rnd/pilot-route-gate.local")).pilotWorkerGate(request, false);
+    if (gate) return gate;
+  }
 
   const url = new URL(request.url);
   const workerId = request.headers.get("x-rnd-worker-id")?.trim() || "";
@@ -145,6 +155,12 @@ export async function GET(request: Request) {
     return NextResponse.json({ error: "Artifact is not a verified generated asset for this job and attempt" }, { status: 409 });
   }
 
+  if (process.env.VERCEL_GIT_COMMIT_REF === "rnd/isolated-italian-bob-pilot") {
+    try {
+      const bytes=await (await import("@/lib/rnd/pilot-storage.local")).readPilotPrivateAsset(artifact.storageKey,artifact.checksum!,artifact.fileSize);
+      return new Response(new Uint8Array(bytes),{headers:{"content-type":artifact.mimeType,"content-length":String(bytes.length),"cache-control":"private, no-store","x-rnd-sha256":artifact.checksum!}});
+    } catch { return NextResponse.json({code:"RND_PILOT_ARTIFACT_READBACK_FAILED"},{status:502}); }
+  }
   const token = requireRndBlobToken();
   if (!token) return NextResponse.json({ error: "R&D artifact storage is not configured" }, { status: 503 });
   const response = await fetch(artifact.blobUrl, {

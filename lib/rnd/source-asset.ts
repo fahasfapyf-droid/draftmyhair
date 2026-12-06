@@ -21,6 +21,11 @@ export async function fetchRndSourceAsset(
   requestUrl: string,
   protectionBypass: string | null,
 ) {
+  if (process.env.VERCEL_GIT_COMMIT_REF === "rnd/isolated-italian-bob-pilot") {
+    const {readPilotPrivateAsset,pilotSourceKey}=await import("./pilot-storage.local");
+    if (asset.storageKey!==pilotSourceKey || asset.mimeType!=="image/jpeg" || !asset.checksum) throw Error("RND_PILOT_SOURCE_SCOPE");
+    return {buffer:await readPilotPrivateAsset(asset.storageKey,asset.checksum,asset.fileSize),mimeType:asset.mimeType};
+  }
   const token = requireRndBlobToken();
   let upstream: Response | null = null;
 

@@ -10,12 +10,17 @@ export const runtime = "nodejs";
 export async function POST(request: Request) {
   const denied = requireRndWorker(request.headers.get("authorization"));
   if (denied) return denied;
+  if (process.env.VERCEL_GIT_COMMIT_REF === "rnd/isolated-italian-bob-pilot") {
+    const gate = await (await import("@/lib/rnd/pilot-route-gate.local")).pilotWorkerGate(request, false);
+    if (gate) return gate;
+  }
   const workerId = request.headers.get("x-rnd-worker-id")?.trim();
   const body = await request.json().catch(() => null);
   const jobId = typeof body?.jobId === "string" ? body.jobId : null;
   const attemptNumber = body?.attemptNumber;
   const claimStartedAt = parseRndClaimGeneration(body?.claimGeneration);
   const phase = body?.phase;
+  if (process.env.VERCEL_GIT_COMMIT_REF === "rnd/isolated-italian-bob-pilot" && (attemptNumber !== 1 || phase === "quota_blocked")) return NextResponse.json({code:"RND_PILOT_NO_REDISPATCH"},{status:409});
   if (!workerId || !jobId || !Number.isInteger(attemptNumber) || attemptNumber < 1 || attemptNumber > 5 ||
       !claimStartedAt || (phase !== "begin" && phase !== "submitted" && phase !== "quota_blocked")) {
     return NextResponse.json({ code: "RND_SUBMISSION_REQUEST_INVALID" }, { status: 400 });

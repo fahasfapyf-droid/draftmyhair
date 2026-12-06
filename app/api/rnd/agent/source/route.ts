@@ -5,6 +5,7 @@ import { requireRndWorker } from "@/lib/rnd/worker-auth";
 export const runtime = "nodejs";
 
 export async function GET(request: Request) {
+  if (process.env.VERCEL_GIT_COMMIT_REF === "rnd/isolated-italian-bob-pilot") return Response.json({code:"RND_PILOT_ROUTE_LOCKED"},{status:409});
   const authResponse = requireRndWorker(request.headers.get("authorization"));
   if (authResponse) return authResponse;
 

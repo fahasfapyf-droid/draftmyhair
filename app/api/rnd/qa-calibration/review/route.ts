@@ -10,6 +10,7 @@ const json = (body: unknown, status = 200) => NextResponse.json(body, { status, 
 const hash = (text: string) => createHash("sha256").update(text).digest("hex");
 
 export async function GET(_request: Request) {
+  if (process.env.VERCEL_GIT_COMMIT_REF === "rnd/isolated-italian-bob-pilot") return Response.json({code:"RND_PILOT_ROUTE_LOCKED"},{status:409});
   const session = await auth();
   if (!session?.user?.id || session.user.role !== "ADMIN") return json({ code: "UNAUTHORIZED" }, 401);
   const reviewer = await prisma.user.findUnique({ where: { id: session.user.id }, select: { role: true, isActive: true, isDeleted: true } });
@@ -22,6 +23,7 @@ export async function GET(_request: Request) {
 }
 
 export async function POST(request: Request) {
+  if (process.env.VERCEL_GIT_COMMIT_REF === "rnd/isolated-italian-bob-pilot") return Response.json({code:"RND_PILOT_ROUTE_LOCKED"},{status:409});
   const session = await auth();
   if (!session?.user?.id || session.user.role !== "ADMIN") return json({ code: "UNAUTHORIZED" }, 401);
   const body = await request.json().catch(() => null);

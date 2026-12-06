@@ -6,6 +6,7 @@ import { AdminSidebar } from "@/components/dashboard/admin/AdminSidebar";
 import { RndConsole } from "@/components/dashboard/admin/RndConsole";
 import { RndRunBuilder } from "@/components/dashboard/admin/RndRunBuilder";
 import { isTransportDeployment } from "@/lib/rnd/transport-contract";
+import { RndPilotPanel } from "@/components/dashboard/admin/RndPilotPanel.local";
 
 export default async function RndAdminPage() {
   const session = await auth();
@@ -21,8 +22,10 @@ export default async function RndAdminPage() {
       sidebar={<AdminSidebar />}
     >
       <div className="space-y-8">
-        <RndRunBuilder transportOnly={transportOnly} />
-        <RndConsole transportOnly={transportOnly} />
+        {process.env.VERCEL_GIT_COMMIT_REF === "rnd/isolated-italian-bob-pilot" ? <RndPilotPanel /> : <>
+          <RndRunBuilder transportOnly={transportOnly} />
+          <RndConsole transportOnly={transportOnly} />
+        </>}
       </div>
     </DashboardLayout>
   );

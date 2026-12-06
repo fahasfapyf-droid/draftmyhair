@@ -8,6 +8,7 @@ export const runtime = "nodejs";
 const sha256 = (value: Buffer) => createHash("sha256").update(value).digest("hex");
 
 export async function GET(request: Request) {
+  if (process.env.VERCEL_GIT_COMMIT_REF === "rnd/isolated-italian-bob-pilot") return Response.json({code:"RND_PILOT_ROUTE_LOCKED"},{status:409});
   const session = await auth();
   if (!session?.user?.id || session.user.role !== "ADMIN") {
     return NextResponse.json({ error: "Unauthorized" }, { status: 401 });

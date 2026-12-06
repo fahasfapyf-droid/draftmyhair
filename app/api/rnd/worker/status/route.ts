@@ -20,6 +20,10 @@ function jsonOrNull(value: unknown): Prisma.InputJsonValue | typeof Prisma.JsonN
 export async function POST(request: Request) {
   const authResponse = requireRndWorker(request.headers.get("authorization"));
   if (authResponse) return authResponse;
+  if (process.env.VERCEL_GIT_COMMIT_REF === "rnd/isolated-italian-bob-pilot") {
+    const gate = await (await import("@/lib/rnd/pilot-route-gate.local")).pilotWorkerGate(request, false);
+    if (gate) return gate;
+  }
   const workerId = stringOrNull(request.headers.get("x-rnd-worker-id"));
   if (!workerId) return NextResponse.json({ error: "x-rnd-worker-id is required" }, { status: 400 });
   const body = (await request.json().catch(() => null)) as StatusBody | null;

@@ -29,6 +29,7 @@ async function credentials() {
   } catch { return null; }
 }
 export async function GET() {
+  if (process.env.VERCEL_GIT_COMMIT_REF === "rnd/isolated-italian-bob-pilot") return Response.json({code:"RND_PILOT_ROUTE_LOCKED"},{status:409});
   const denied = await gate();
   if (denied) return denied;
   const sources = await prisma.rnDAsset.findMany({
@@ -38,6 +39,7 @@ export async function GET() {
   return reply({ sources });
 }
 export async function POST(request: Request) {
+  if (process.env.VERCEL_GIT_COMMIT_REF === "rnd/isolated-italian-bob-pilot") return Response.json({code:"RND_PILOT_ROUTE_LOCKED"},{status:409});
   const denied = await gate();
   if (denied) return denied;
   const creds = await credentials();

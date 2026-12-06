@@ -43,6 +43,9 @@ const GENERATION_TIMEOUT_MS = 300_000;
 const STATUS_HEARTBEAT_MS = 15_000;
 const RUN_ONCE = /^(1|true|yes)$/i.test(process.env.RND_WORKER_ONCE ?? "");
 const WORKER_VERSION = process.env.RND_WORKER_VERSION ?? "local-gemini-qwen-worker-v2";
+const PILOT_MODE = process.env.RND_PILOT_WORKER_ENABLED === "1";
+const PILOT_JOB_ID = "rnd-italian-bob-pilot-20261206-001";
+if (PILOT_MODE && (!RUN_ONCE || process.env.RND_WORKER_MODE !== "generation" || process.env.RND_PILOT_APPROVED_ORIGIN !== API_BASE || !/^draftmyhair-[a-z0-9-]+-draftmyhair\.vercel\.app$/i.test(apiTarget.hostname))) throw Error("RND_PILOT_LOCAL_SCOPE_REJECTED");
 
 
 interface SourceAsset {
@@ -119,11 +122,13 @@ async function api(pathname: string, init: RequestInit = {}) {
   const headers = new Headers(init.headers);
   headers.set("Authorization", `Bearer ${WORKER_TOKEN}`);
   headers.set("X-RND-Worker-Id", await workerId());
-  return fetch(`${API_BASE}${pathname}`, { ...init, headers });
+  if (PILOT_MODE) headers.set("x-rnd-worker-protocol", RND_WORKER_PROTOCOL_VERSION);
+  return fetch(`${API_BASE}${pathname}`, { ...init, headers, ...(PILOT_MODE ? {redirect:"error" as const} : {}) });
 }
 
 let cachedWorkerId: string | null = null;
 async function workerId() {
+  if (PILOT_MODE) return "rnd-italian-bob-pilot-worker-001";
   if (cachedWorkerId) return cachedWorkerId;
   try {
     cachedWorkerId = (await readFile(WORKER_ID_FILE, "utf8")).trim() || null;
@@ -136,7 +141,12 @@ async function workerId() {
 }
 
 async function assertServer() {
-  await verifyRndWorkerHello(await api("/api/rnd/worker/hello"));
+  if (PILOT_MODE) {
+    const hello = await api("/api/rnd/worker/hello",{signal:AbortSignal.timeout(30000)});
+    await verifyRndWorkerHello(hello.clone());
+    const proof=await hello.json();
+    if (proof.scope!=="isolated"||proof.allowedJobCount!==1||proof.pilotJobId!==PILOT_JOB_ID||proof.pilotMaxAttempts!==1||proof.pilotDatabase!=="dmh_rnd") throw Error("RND_PILOT_SERVER_PROOF_REJECTED");
+  } else await verifyRndWorkerHello(await api("/api/rnd/worker/hello"));
   console.log(`Connected to R&D worker API ${API_BASE}; protocol ${RND_WORKER_PROTOCOL_VERSION}.`);
 }
 
@@ -153,6 +163,7 @@ async function claim(): Promise<ClaimResponse> {
   }
   if (!response.ok) throw new Error(`Claim failed: HTTP ${response.status} ${await response.text()}`);
   const result = await response.json() as ClaimResponse;
+  if (PILOT_MODE && result.job && (result.job.id!==PILOT_JOB_ID||result.job.attemptNumber!==1||result.job.attemptCount!==0||result.job.resumeArtifactId||result.job.sourceAsset.id!=="cmxbzrt8e0000ml02qxnp1qa3"||result.job.sourceAsset.checksum!=="e339c766af6b6c6411d1489c6a6ca12cbce108eea6318d6252e382167bbfe8f5")) throw Error("RND_PILOT_CLAIM_REJECTED");
   if (result.job && !isClaimGeneration(result.job.claimGeneration)) {
     throw new Error("Claim response did not include a valid claim generation.");
   }
@@ -722,6 +733,8 @@ async function main() {
   // Direct generation entry points must fail before initializing local services.
   if (process.env.RND_WORKER_MODE && process.env.RND_WORKER_MODE !== "generation")
     throw new Error("Use the worker start entry point for transport mode.");
+  // Pilot authorization must precede any browser or model runtime initialization.
+  if (PILOT_MODE) await assertServer();
   let statusTimer: ReturnType<typeof setInterval> | null = null;
   let context: BrowserContext | null = null;
   let shutdownRequested = false;
@@ -787,7 +800,7 @@ async function main() {
     await ensureLocalHindsightRuntime();
     await verifyLocalHindsight();
     console.log("Local Hindsight verified at 127.0.0.1:8888; bank " + hindsightConfig.bankId + ".");
-    await assertServer();
+    if (!PILOT_MODE) await assertServer();
 
     let geminiProfile = await selectGeminiProfile();
     geminiProfileForStatus = geminiProfile;
@@ -876,6 +889,7 @@ async function main() {
         return;
       }
       if (action === "ROTATE") {
+        if (PILOT_MODE) { console.error("Pilot stops after quota rejection; no automatic rotation or redispatch."); return; }
         await closeContextSafely();
         let rotated = false;
         while (!shutdownRequested) {

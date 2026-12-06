@@ -11,6 +11,10 @@ export const runtime = "nodejs";
 export async function POST(request: Request) {
   const authResponse = requireRndWorker(request.headers.get("authorization"));
   if (authResponse) return authResponse;
+  if (process.env.VERCEL_GIT_COMMIT_REF === "rnd/isolated-italian-bob-pilot") {
+    const gate = await (await import("@/lib/rnd/pilot-route-gate.local")).pilotWorkerGate(request, true);
+    if (gate) return gate;
+  }
   if (request.headers.has("x-rnd-transport")) {
     const { workerTransport } = await import("@/lib/rnd/transport-api");
     return workerTransport(request, "claim");

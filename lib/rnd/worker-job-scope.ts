@@ -17,6 +17,7 @@ const MAX_ISOLATED_JOB_IDS = 25;
 export function resolveRndWorkerJobScope(
   env: NodeJS.ProcessEnv = process.env,
 ): RndWorkerJobScope {
+  if (env.VERCEL_GIT_COMMIT_REF === "rnd/isolated-italian-bob-pilot" && (env.VERCEL_ENV !== "preview" || env.RND_WORKER_ISOLATED_JOB_ID !== "rnd-italian-bob-pilot-20261206-001" || (env.RND_WORKER_ISOLATED_JOB_IDS && env.RND_WORKER_ISOLATED_JOB_IDS !== "rnd-italian-bob-pilot-20261206-001") || env.RND_MAX_GENERATION_ATTEMPTS !== "1" || env.RND_PILOT_GENERATION_ENABLED !== "1" || env.RND_PILOT_STAGE_ENABLED !== "0" || env.RND_PILOT_SOURCE_CONFIRMED !== "1")) return {kind:"invalid",code:"RND_WORKER_JOB_SCOPE_INVALID"};
   const rawList = typeof env.RND_WORKER_ISOLATED_JOB_IDS === "string"
     ? env.RND_WORKER_ISOLATED_JOB_IDS.trim()
     : "";

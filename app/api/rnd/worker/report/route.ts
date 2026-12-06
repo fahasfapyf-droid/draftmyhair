@@ -59,7 +59,11 @@ function scoreFromQaJson(value: unknown, key: string) {
   return typeof score === "number" ? score : typeof score === "string" ? Number(score) : null;
 }
 
-async function fetchPrivateArtifact(blobUrl: string, mimeType: string, checksum: string | null, fileSize: number) {
+async function fetchPrivateArtifact(blobUrl: string, mimeType: string, checksum: string | null, fileSize: number, storageKey?: string) {
+  if (process.env.VERCEL_GIT_COMMIT_REF === "rnd/isolated-italian-bob-pilot") {
+    if (!storageKey || !checksum) throw Error("RND_PILOT_ARTIFACT_SCOPE");
+    return {buffer:await (await import("@/lib/rnd/pilot-storage.local")).readPilotPrivateAsset(storageKey,checksum,fileSize),mimeType};
+  }
   const token = requireRndBlobToken();
   if (!token) throw new Error("Blob storage is not configured for R&D QA.");
   const response = await fetch(blobUrl, {
@@ -130,6 +134,10 @@ function validateLocalQaMetadata(
 export async function POST(request: Request) {
   const authResponse = requireRndWorker(request.headers.get("authorization"));
   if (authResponse) return authResponse;
+  if (process.env.VERCEL_GIT_COMMIT_REF === "rnd/isolated-italian-bob-pilot") {
+    const gate = await (await import("@/lib/rnd/pilot-route-gate.local")).pilotWorkerGate(request, false);
+    if (gate) return gate;
+  }
   if (request.headers.has("x-rnd-transport")) {
     const { workerTransport } = await import("@/lib/rnd/transport-api");
     return workerTransport(request, "report");
@@ -298,7 +306,7 @@ export async function POST(request: Request) {
 
     const [source, generated] = await Promise.all([
       fetchRndSourceAsset(job.target.sourceAsset, request.url, request.headers.get("x-vercel-protection-bypass")),
-      fetchPrivateArtifact(artifact.blobUrl, artifact.mimeType, artifact.checksum, artifact.fileSize),
+      fetchPrivateArtifact(artifact.blobUrl, artifact.mimeType, artifact.checksum, artifact.fileSize, artifact.storageKey),
     ]);
     imageIntegrity = await runRndImageIntegrityCheck(source.buffer, generated.buffer);
     qa = parseRndQaResult(body.qa);
@@ -660,6 +668,10 @@ export async function POST(request: Request) {
 export async function GET(request: Request) {
   const authResponse = requireRndWorker(request.headers.get("authorization"));
   if (authResponse) return authResponse;
+  if (process.env.VERCEL_GIT_COMMIT_REF === "rnd/isolated-italian-bob-pilot") {
+    const gate = await (await import("@/lib/rnd/pilot-route-gate.local")).pilotWorkerGate(request, false);
+    if (gate) return gate;
+  }
 
   const jobId = new URL(request.url).searchParams.get("jobId")?.trim();
   if (!jobId) return NextResponse.json({ error: "jobId is required" }, { status: 400 });

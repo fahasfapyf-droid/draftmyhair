@@ -16,6 +16,7 @@ const sha256 = (value: string) => createHash("sha256").update(value, "utf8").dig
 const isRecord = (value: unknown): value is Record<string, unknown> => Boolean(value && typeof value === "object" && !Array.isArray(value));
 
 export async function POST(request: Request) {
+  if (process.env.VERCEL_GIT_COMMIT_REF === "rnd/isolated-italian-bob-pilot") return Response.json({code:"RND_PILOT_ROUTE_LOCKED"},{status:409});
   if (process.env.VERCEL_ENV !== "preview" || process.env.VERCEL_GIT_COMMIT_REF !== "rnd/agent-learning-deerflow-v1") {
     return NextResponse.json({ error: "Not found" }, { status: 404, headers: { "cache-control": "no-store" } });
   }

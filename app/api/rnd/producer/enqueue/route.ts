@@ -12,6 +12,7 @@ export const runtime = "nodejs";
 const MAX_SOURCE_BYTES = 15 * 1024 * 1024;
 
 export async function POST(request: Request) {
+  if (process.env.VERCEL_GIT_COMMIT_REF === "rnd/isolated-italian-bob-pilot") return Response.json({code:"RND_PILOT_ROUTE_LOCKED"},{status:409});
   const auth = requireRndProducer(request);
   if (auth) return auth;
   if (isTransportDeployment()) return NextResponse.json({ code: "RND_TRANSPORT_DEPLOYMENT" }, { status: 409 });
