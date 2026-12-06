@@ -49,7 +49,7 @@ type Job = {
   failureMessage: string | null;
 };
 
-export function RndConsole() {
+export function RndConsole({ transportOnly = false }: { transportOnly?: boolean } = {}) {
   const [jobs, setJobs] = useState<Job[]>([]);
   const [workers, setWorkers] = useState<Worker[]>([]);
   const [loading, setLoading] = useState(true);
@@ -83,6 +83,7 @@ export function RndConsole() {
   }, [load]);
 
   const createRegression = async () => {
+    if (transportOnly) return;
     setCreating(true);
     setMessage(null);
     try {
@@ -138,10 +139,10 @@ export function RndConsole() {
           <button
             type="button"
             onClick={createRegression}
-            disabled={creating}
+            disabled={creating || transportOnly}
             className="inline-flex shrink-0 items-center justify-center rounded-lg bg-brand-ink px-4 py-2.5 text-sm font-semibold text-white transition hover:opacity-90 disabled:cursor-not-allowed disabled:opacity-50"
           >
-            {creating ? "Creating…" : "Create fresh E2E test"}
+            {transportOnly ? "Generation locked" : creating ? "Creating…" : "Create fresh E2E test"}
           </button>
         </div>
         {message ? (

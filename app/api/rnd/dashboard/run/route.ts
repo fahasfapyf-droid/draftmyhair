@@ -1,4 +1,6 @@
-import { adminTransport } from "@/lib/rnd/transport-api";
+import { adminTransport, transportScope } from "@/lib/rnd/transport-api";
+import { verifyPreviewIdentity } from "@/lib/rnd/preview-identity";
+import { previewDashboardStyles } from "@/lib/rnd/preview-dashboard";
 import { isTransportDeployment, transportPurpose } from "@/lib/rnd/transport-contract";
 import { NextResponse } from "next/server";
 import { auth } from "@/auth";
@@ -13,7 +15,11 @@ export async function GET(request: Request) {
   const transportRequest = new URL(request.url).searchParams.get("purpose") === transportPurpose;
   if (isTransportDeployment()) {
     if (transportRequest) return adminTransport();
-    return NextResponse.json({ styles: [], transportEnabled: true }, { headers: { "Cache-Control": "no-store" } });
+    if (!transportScope()) return NextResponse.json({ styles: [], transportEnabled: true }, { headers: { "Cache-Control": "no-store" } });
+    const identity = await verifyPreviewIdentity();
+    if (!identity.ok) return identity;
+    const styles = await previewDashboardStyles();
+    return NextResponse.json({ styles, transportEnabled: true }, { headers: { "Cache-Control": "no-store" } });
   }
   if (transportRequest) return adminTransport();
   const styles = await prisma.hairstyle.findMany({

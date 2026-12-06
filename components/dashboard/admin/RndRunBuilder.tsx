@@ -1,6 +1,8 @@
 "use client";
 
 import { useEffect, useMemo, useState } from "react";
+import { RndPreviewTargets } from "./RndPreviewTargets";
+import type { PreviewStyle } from "@/lib/rnd/preview-dashboard";
 
 type Source = {
   id: string;
@@ -32,7 +34,7 @@ const labels: Record<string, string> = {
   BEARD_REMOVAL: "Beard Removal",
 };
 
-export function RndRunBuilder() {
+export function RndRunBuilder({ transportOnly = false }: { transportOnly?: boolean } = {}) {
   const [sources, setSources] = useState<Source[]>([]);
   const [styles, setStyles] = useState<Style[]>([]);
   const [selectedSources, setSelectedSources] = useState<string[]>([]);
@@ -43,7 +45,9 @@ export function RndRunBuilder() {
   const [cohort, setCohort] = useState("");
   const [runName, setRunName] = useState("");
   const [notice, setNotice] = useState("");
-  const [transportEnabled, setTransportEnabled] = useState(false);
+  const [transportEnabled, setTransportEnabled] = useState(transportOnly);
+  const [previewStyles, setPreviewStyles] = useState<PreviewStyle[]>([]);
+  const [initialLoadError, setInitialLoadError] = useState("");
   const [busy, setBusy] = useState(false);
   const [uploadOpen, setUploadOpen] = useState(false);
   const [metadataOpen, setMetadataOpen] = useState(false);
@@ -59,8 +63,12 @@ export function RndRunBuilder() {
   async function load() {
     const t = await fetch("/api/rnd/dashboard/run", { cache: "no-store" });
     const tb = await t.json();
-    setTransportEnabled(tb.transportEnabled === true);
-    if (tb.transportEnabled === true) return;
+    if (!t.ok) { setInitialLoadError("R&D dashboard unavailable (HTTP " + t.status + ")."); return; }
+    setTransportEnabled(transportOnly || tb.transportEnabled === true);
+    if (transportOnly || tb.transportEnabled === true) {
+      setPreviewStyles(Array.isArray(tb.styles) ? tb.styles : []);
+      return;
+    }
     const s = await fetch("/api/rnd/dashboard/sources", { cache: "no-store" });
     const sb = await s.json();
     setSources(Array.isArray(sb.sources) ? sb.sources : []);
@@ -81,7 +89,7 @@ export function RndRunBuilder() {
     } finally { setBusy(false); }
   }
 
-  useEffect(() => { void load(); }, []);
+  useEffect(() => { void load().catch(() => setInitialLoadError("R&D dashboard unavailable.")); }, []);
 
   const filteredSources = useMemo(() => {
     const q = filter.trim().toLowerCase();
@@ -154,13 +162,19 @@ export function RndRunBuilder() {
     } finally { setBusy(false); }
   }
 
+  if (initialLoadError && !transportEnabled) return <p role="alert">{initialLoadError}</p>;
   if (transportEnabled) return (
-    <section className="space-y-3 rounded-xl border border-border p-5">
-      <h2>Worker connection test</h2>
-      <button type="button" disabled={busy} onClick={() => void connectionTest(true)}>Queue connection test</button>
-      <button type="button" disabled={busy} onClick={() => void connectionTest(false)}>Read receipt</button>
-      <p role="status">{notice}</p>
-    </section>
+    <div className="space-y-6">
+      <details open className="space-y-3 rounded-xl border border-border p-5">
+        <summary className="cursor-pointer font-semibold">Worker connection test</summary>
+        <div className="flex flex-wrap gap-3">
+          <button type="button" disabled={busy} onClick={() => void connectionTest(true)} className="rounded-md border border-border px-3 py-2 text-sm">Queue connection test</button>
+          <button type="button" disabled={busy} onClick={() => void connectionTest(false)} className="rounded-md border border-border px-3 py-2 text-sm">Read receipt</button>
+        </div>
+        <p role="status" className="break-all text-sm">{notice}</p>
+      </details>
+      {initialLoadError ? <p role="alert">{initialLoadError}</p> : <RndPreviewTargets styles={previewStyles} />}
+    </div>
   );
   return (
     <div className="space-y-6">

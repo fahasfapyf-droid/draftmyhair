@@ -5,6 +5,7 @@ import { DashboardLayout } from "@/components/dashboard/DashboardLayout";
 import { AdminSidebar } from "@/components/dashboard/admin/AdminSidebar";
 import { RndConsole } from "@/components/dashboard/admin/RndConsole";
 import { RndRunBuilder } from "@/components/dashboard/admin/RndRunBuilder";
+import { isTransportDeployment } from "@/lib/rnd/transport-contract";
 
 export default async function RndAdminPage() {
   const session = await auth();
@@ -12,6 +13,7 @@ export default async function RndAdminPage() {
   if (!session?.user?.id) redirect("/login");
   if (session.user.role !== "ADMIN") redirect("/dashboard");
 
+  const transportOnly = isTransportDeployment();
   return (
     <DashboardLayout
       title="R&D Run Builder & Control"
@@ -19,8 +21,8 @@ export default async function RndAdminPage() {
       sidebar={<AdminSidebar />}
     >
       <div className="space-y-8">
-        <RndRunBuilder />
-        <RndConsole />
+        <RndRunBuilder transportOnly={transportOnly} />
+        <RndConsole transportOnly={transportOnly} />
       </div>
     </DashboardLayout>
   );
