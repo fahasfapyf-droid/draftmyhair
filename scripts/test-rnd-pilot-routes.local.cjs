@@ -53,7 +53,7 @@ test("Pilot route integration with offline Prisma and Blob fixtures",async t=>{
   const base=()=>({styles:[localStyle],jobs:[history],targets:[],campaigns:[],attempts:[],assets:[]});
   let state=structuredClone(base()), identity="dmh_rnd_app", admin=true, failCreate=false, txCalls=0;
   const source={id:c.pilotSourceId,kind:"SOURCE",immutable:true,checksum:expectedChecksum,fileSize:c.pilotSourceSize,storageKey:sourceKey,mimeType:"image/jpeg",blobUrl:"https://fixture.invalid/source",width:1856,height:2304};
-  function jobWithRelations(st,id){const j=st.jobs.find(r=>r.id===id);if(!j)return null;const target=st.targets.find(x=>x.id===j.targetId);return {...j,attempts:st.attempts.filter(a=>a.jobId===id),target:target?{...target,sourceAsset:source,campaign:st.campaigns.find(x=>x.id===target.campaignId)}:null}}
+  function jobWithRelations(st,id){const j=st.jobs.find(r=>r.id===id);if(!j)return null;const target=st.targets.find(x=>x.id===j.targetId);return {...j,attempts:st.attempts.filter(a=>a.jobId===id).map(a=>({...a,artifact:st.assets.find(x=>x.id===a.artifactId)??null})),target:target?{...target,sourceAsset:source,campaign:st.campaigns.find(x=>x.id===target.campaignId)}:null}}
   function attemptWithArtifact(st,where){const a=st.attempts.find(a=>where.id?a.id===where.id:a.jobId===where.jobId_attemptNumber?.jobId&&a.attemptNumber===where.jobId_attemptNumber?.attemptNumber);return a?{...a,artifact:st.assets.find(x=>x.id===a.artifactId)??null}:null}
   const db={
     rnDAttempt:{findUnique:async({where})=>attemptWithArtifact(state,where)},
@@ -122,7 +122,7 @@ test("Pilot route integration with offline Prisma and Blob fixtures",async t=>{
     assert.deepEqual(await s.readPilotPrivateAsset(a.storageKey,a.checksum,a.fileSize),Buffer.from("mock artifact"));
   });
   const origin="https://pilot-fixture.invalid";
-  const header={authorization:"Bearer local-fixture","x-rnd-worker-id":"rnd-italian-bob-pilot-worker-001","x-rnd-worker-protocol":"2","content-type":"application/json",origin};
+  const header={authorization:"Bearer local-fixture","x-rnd-worker-id":"rnd-italian-bob-pilot-worker-001","x-rnd-worker-protocol":"2","x-rnd-pilot-policy":"independent-qa-review-v1","content-type":"application/json",origin};
   const req=(method="POST",body,extra={},query="")=>new Request(origin+"/api/rnd/pilot"+query,{method,headers:{...header,...extra},body:body===undefined?undefined:JSON.stringify(body)});
   await t.test("actual staging API is scoped, admin-only, same-origin and stage/execute mutually exclusive",async()=>{
     state=structuredClone(base());Object.assign(process.env,env);
@@ -153,12 +153,15 @@ test("Pilot route integration with offline Prisma and Blob fixtures",async t=>{
     process.env.RND_PILOT_STAGE_ENABLED="0";process.env.RND_PILOT_GENERATION_ENABLED="1";
     assert.equal((await m.hello.GET(req("GET"))).status,409);
     process.env.RND_PILOT_SOURCE_CONFIRMED="1";
+    assert.equal((await m.hello.GET(req("GET"))).status,409);
+    process.env.RND_PILOT_WORKER_ENABLED="1";
+    assert.equal((await m.hello.GET(req("GET",undefined,{"x-rnd-pilot-policy":"old"}))).status,409);
     assert.equal((await m.hello.GET(req("GET",undefined,{"x-rnd-worker-id":"wrong"}))).status,403);
     assert.equal((await m.hello.GET(req("GET",undefined,{"x-rnd-worker-protocol":"1"}))).status,403);
     assert.equal((await m.hello.GET(req("GET",undefined,{"x-rnd-transport":"json-receipt-v1"}))).status,403);
     identity="wrong";assert.equal((await m.hello.GET(req("GET"))).status,503);identity="dmh_rnd_app";
     assert.equal(m.scope.checkRndWorkerJobScope("historical-unlisted").ok,false);
-    const hello=await m.hello.GET(req("GET"));assert.equal(hello.status,200);const proof=await hello.json();assert.equal(proof.pilotJobId,c.pilotJobId);assert.equal(proof.allowedJobCount,1);assert.equal(proof.pilotMaxAttempts,1);
+    const hello=await m.hello.GET(req("GET"));assert.equal(hello.status,200);const proof=await hello.json();assert.equal(proof.pilotJobId,c.pilotJobId);assert.equal(proof.allowedJobCount,1);assert.equal(proof.pilotMaxAttempts,1);assert.equal(proof.pilotQaPolicy,"independent-qa-review-v1");
     const response=await m.claim.POST(req());assert.equal(response.status,200);const claim=(await response.json()).job;assert.equal(claim.id,c.pilotJobId);assert.equal(claim.attemptNumber,1);
     assert.equal(state.attempts.length,1);assert.equal(state.attempts[0].submittedAt,null);assert.deepEqual(state.jobs.find(x=>x.id===history.id),history);
     assert.equal((await m.claim.POST(req())).status,409);
@@ -194,6 +197,24 @@ test("Pilot route integration with offline Prisma and Blob fixtures",async t=>{
     corruptRead=true;assert.equal((await m.artifacts.GET(req("GET",undefined,{},query))).status,502);corruptRead=false;
     assert.equal((await m.claim.POST(req())).status,409);
     assert.equal(state.attempts.length,1);assert.deepEqual(state.jobs.find(x=>x.id===history.id),history);
+  });
+
+  await t.test("pilot review is read-only, admin scoped, terminal-only and locked until all switches off",async()=>{
+    const r=(mode)=>m.pilot.GET(req("GET",undefined,{},"?review="+mode));
+    assert.equal((await r("1")).status,409);
+    process.env.RND_PILOT_STAGE_ENABLED="0";process.env.RND_PILOT_GENERATION_ENABLED="0";process.env.RND_PILOT_WORKER_ENABLED="0";
+    assert.equal((await r("1")).status,409);
+    // Synthetic terminal outcome only; no live report or generation.
+    const j=state.jobs.find(x=>x.id===c.pilotJobId);j.status="FAILED";j.attemptCount=1;
+    const a=state.attempts[0];a.verdict="FAILED";a.qaJson={fixture:true};
+    const before=structuredClone(state);
+    admin=false;assert.equal((await r("1")).status,401);admin=true;
+    const report=await r("1");assert.equal(report.status,200);const body=await report.json();assert.equal(body.jobId,c.pilotJobId);assert.equal(body.hindsightRetention,"DEFERRED");assert.equal(body.publicationAllowed,false);
+    const sourceResponse=await r("source");assert.equal(sourceResponse.status,200);assert.deepEqual(Buffer.from(await sourceResponse.arrayBuffer()),fixtureSource);
+    const artifactResponse=await r("artifact");assert.equal(artifactResponse.status,200);assert.deepEqual(Buffer.from(await artifactResponse.arrayBuffer()),Buffer.from("synthetic generated artifact"));
+    assert.equal((await r("other")).status,400);
+    corruptRead=true;assert.equal((await r("artifact")).status,409);corruptRead=false;
+    assert.deepEqual(state,before);
   });
 
 });

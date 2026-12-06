@@ -13,6 +13,8 @@ import { fenceRndReportLease, hasValidRndLeaseExpiry, validateRndClaimGeneration
 import { checkRndWorkerJobScope } from "@/lib/rnd/worker-job-scope";
 
 export const runtime = "nodejs";
+const LOCAL_INDEPENDENT_ALIAS = "SmolVLM2-2.2B-Instruct";
+const LOCAL_INDEPENDENT_SHA = "0cf76814555b8665149075b74ab6b5c1d428ea1d3d01c1918c12012e8d7c9f58";
 const LOCAL_QWEN_MODEL_ALIAS = "Qwen3VL-8B-Instruct";
 const LOCAL_QWEN_MODEL_SHA256 = "67d1659bfe71b89d50b45a4ad1a9e5b997e5bb16ce5da66a6a6167abd569e9e2";
 const LOCAL_LLAMA_SERVER_SHA256 = "cf71ce63369f729a212b61041ffee09ed110c8ee9ff5cc3ca0bdfb170ace5a52";
@@ -99,11 +101,15 @@ function validateLocalQaMetadata(
   generatedBuffer: Buffer,
 ) {
   if (!isRecord(value)) throw new Error("RND_LOCAL_QA_INVALID_RESPONSE: local model provenance is missing.");
+  const independent = process.env.VERCEL_GIT_COMMIT_REF === "rnd/isolated-italian-bob-pilot" && expectedPass === "FINAL_ADVERSARIAL";
+  const provider = independent ? "local-smolvlm2" : "local-qwen3-vl";
+  const alias = independent ? LOCAL_INDEPENDENT_ALIAS : LOCAL_QWEN_MODEL_ALIAS;
+  const modelSha = independent ? LOCAL_INDEPENDENT_SHA : LOCAL_QWEN_MODEL_SHA256;
   const sha256 = (buffer: Buffer) => createHash("sha256").update(buffer).digest("hex");
   const tokenCount = (item: unknown) => item === null || (typeof item === "number" && Number.isInteger(item) && item >= 0 && item <= 100_000);
-  if (value.provider !== "local-qwen3-vl" ||
-      value.modelAlias !== LOCAL_QWEN_MODEL_ALIAS ||
-      value.modelSha256 !== LOCAL_QWEN_MODEL_SHA256 ||
+  if (value.provider !== provider ||
+      value.modelAlias !== alias ||
+      value.modelSha256 !== modelSha ||
       value.serverSha256 !== LOCAL_LLAMA_SERVER_SHA256 ||
       value.pass !== expectedPass ||
       typeof value.latencyMs !== "number" || !Number.isFinite(value.latencyMs) || value.latencyMs < 0 || value.latencyMs > 120_000 ||
@@ -115,9 +121,9 @@ function validateLocalQaMetadata(
     throw new Error("RND_LOCAL_QA_INVALID_RESPONSE: local model provenance or image-input binding is invalid.");
   }
   return {
-    provider: "local-qwen3-vl",
-    modelAlias: LOCAL_QWEN_MODEL_ALIAS,
-    modelSha256: LOCAL_QWEN_MODEL_SHA256,
+    provider,
+    modelAlias: alias,
+    modelSha256: modelSha,
     serverSha256: LOCAL_LLAMA_SERVER_SHA256,
     pass: expectedPass,
     latencyMs: value.latencyMs,
@@ -311,7 +317,8 @@ export async function POST(request: Request) {
     imageIntegrity = await runRndImageIntegrityCheck(source.buffer, generated.buffer);
     qa = parseRndQaResult(body.qa);
 
-    if (!isRecord(body.localQa) || body.localQa.verificationMode !== "same-model-second-pass") {
+    const expectedMode = process.env.VERCEL_GIT_COMMIT_REF === "rnd/isolated-italian-bob-pilot" ? "independent-smolvlm2" : "same-model-second-pass";
+    if (!isRecord(body.localQa) || body.localQa.verificationMode !== expectedMode) {
       throw new Error("RND_LOCAL_QA_INVALID_RESPONSE: local QA provenance or second-pass mode is missing.");
     }
     const primaryMetadata = validateLocalQaMetadata(body.localQa.primary, "PRIMARY", source.buffer, generated.buffer);
@@ -341,7 +348,7 @@ export async function POST(request: Request) {
       modelAlias: LOCAL_QWEN_MODEL_ALIAS,
       modelSha256: LOCAL_QWEN_MODEL_SHA256,
       serverSha256: LOCAL_LLAMA_SERVER_SHA256,
-      verificationMode: "same-model-second-pass",
+      verificationMode: expectedMode,
       primary: primaryMetadata,
       final: finalMetadata,
     };
@@ -513,7 +520,7 @@ export async function POST(request: Request) {
     },
   };
   // Do not repeat an ineffective correction or resample indefinitely.
-  const refinementCandidate = repeatedIneffectiveRefinement ? null : rawRefinement;
+  const refinementCandidate = process.env.VERCEL_GIT_COMMIT_REF === "rnd/isolated-italian-bob-pilot" || repeatedIneffectiveRefinement ? null : rawRefinement;
   const refinementBuild = refinementCandidate
     ? await buildRndPrompt({ prompt, refinement: refinementCandidate })
     : null;
@@ -522,7 +529,7 @@ export async function POST(request: Request) {
     : false;
   const refinement = refinementApplied ? refinementCandidate : null;
   qaWithMemory.learning = {
-    decision: refinementApplied ? "LOCAL_GEMMA_PENDING" : "STOP",
+    decision: process.env.VERCEL_GIT_COMMIT_REF === "rnd/isolated-italian-bob-pilot" ? "HUMAN_REVIEW_REQUIRED" : refinementApplied ? "LOCAL_GEMMA_PENDING" : "STOP",
     evidenceIds: [],
   };
 

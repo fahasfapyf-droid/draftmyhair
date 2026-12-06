@@ -4,6 +4,8 @@ const POWERSHELL = process.env.SystemRoot
   ? process.env.SystemRoot + "\\System32\\WindowsPowerShell\\v1.0\\powershell.exe"
   : "powershell.exe";
 
+const SMOL_ENSURE_SCRIPT = "D:\\DMH-RND-LocalQA\\Runtime\\SmolVLM2-IndependentQA\\Ensure-SmolVLM2-IndependentQA.ps1";
+const SMOL_STOP_SCRIPT = "D:\\DMH-RND-LocalQA\\Runtime\\SmolVLM2-IndependentQA\\Stop-SmolVLM2-IndependentQA.ps1";
 const QWEN_ENSURE_SCRIPT = "D:\\DMH-RND-LocalQA\\Runtime\\Qwen3VL-QA\\Ensure-Qwen3VL-QA.ps1";
 const QWEN_STOP_SCRIPT = "D:\\DMH-RND-LocalQA\\Runtime\\Qwen3VL-QA\\Stop-Qwen3VL-QA.ps1";
 const GEMMA_ENSURE_SCRIPT = "D:\\DMH-RND-LocalQA\\Runtime\\GemmaPromptOptimizer\\Ensure-Gemma4-E4B-PromptOptimizer.ps1";
@@ -97,4 +99,18 @@ export async function ensureLocalGemmaRuntime() {
   await runScript(QWEN_STOP_SCRIPT, "Qwen runtime shutdown", 60_000);
   await stopOwnedModelSlot();
   await runScript(GEMMA_ENSURE_SCRIPT, "Gemma 4 E4B prompt-optimizer runtime");
+}
+
+export async function stopPilotVisionRuntimes() {
+  await runScript(SMOL_STOP_SCRIPT,"SmolVLM2 shutdown",60_000);
+  await runScript(QWEN_STOP_SCRIPT,"Qwen shutdown",60_000);
+}
+export async function ensurePilotQwenRuntime() {
+  await runScript(SMOL_STOP_SCRIPT,"SmolVLM2 shutdown",60_000);
+  await ensureLocalQwenRuntime();
+}
+export async function ensurePilotIndependentRuntime() {
+  await runScript(QWEN_STOP_SCRIPT,"Qwen shutdown",60_000);
+  await stopOwnedModelSlot();
+  await runScript(SMOL_ENSURE_SCRIPT,"SmolVLM2 independent QA",240_000);
 }

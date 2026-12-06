@@ -81,3 +81,11 @@ test("truncated local Qwen output fails closed with a retryable local-QA error",
     (error: unknown) => error instanceof LocalRndQaError && error.code === "RND_LOCAL_QA_INVALID_RESPONSE",
   );
 });
+
+test("pilot uses distinct pinned SmolVLM2 loopback and preserves image binding; no same-model fallback", async()=>{
+ const {source,generated}=await fixtureImages();let independent=0,qwen=0;
+ const primary=await runLocalRndQa(source,generated,"Italian Bob fixture",{ensureQwen:async()=>{qwen++},fetchImpl:async(url)=>{assert.equal(String(url),"http://127.0.0.1:65341/v1/chat/completions");return Response.json({choices:[{finish_reason:"stop",message:{content:JSON.stringify(goodQa)}}]})}});
+ const final=await runLocalRndFinalVerification(source,generated,"Italian Bob fixture",{independent:true,ensureQwen:async()=>assert.fail("no Qwen fallback"),ensureIndependent:async()=>{independent++},fetchImpl:async(url,init)=>{assert.equal(String(url),"http://127.0.0.1:65342/v1/chat/completions");const body=JSON.parse(String(init?.body));assert.equal(body.model,"SmolVLM2-2.2B-Instruct");assert.equal(body.response_format.json_schema.strict,true);return Response.json({choices:[{finish_reason:"stop",message:{content:JSON.stringify(goodFinal)}}]})}});
+ assert.equal(qwen,1);assert.equal(independent,1);assert.equal(final.metadata.provider,"local-smolvlm2");assert.equal(final.metadata.modelSha256,"0cf76814555b8665149075b74ab6b5c1d428ea1d3d01c1918c12012e8d7c9f58");assert.equal(final.metadata.inputSha256,primary.metadata.inputSha256);
+ await assert.rejects(runLocalRndFinalVerification(source,generated,"Italian Bob fixture",{independent:true,ensureQwen:async()=>assert.fail("no fallback"),ensureIndependent:async()=>{throw Error("fixture offline")},fetchImpl:async()=>assert.fail("no request")}),/fixture offline/);
+});

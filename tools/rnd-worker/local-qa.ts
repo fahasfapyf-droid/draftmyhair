@@ -10,15 +10,18 @@ import {
   type RndFinalVerificationResult,
   type RndQaResult,
 } from "../../lib/rnd/qa.js";
-import { ensureLocalQwenRuntime } from "./local-model-runtime.js";
+import { ensureLocalQwenRuntime, ensurePilotIndependentRuntime } from "./local-model-runtime.js";
 
 const QWEN_API = "http://127.0.0.1:65341/v1/chat/completions";
+const INDEPENDENT_API = "http://127.0.0.1:65342/v1/chat/completions";
+const INDEPENDENT_ALIAS = "SmolVLM2-2.2B-Instruct";
+const INDEPENDENT_SHA = "0cf76814555b8665149075b74ab6b5c1d428ea1d3d01c1918c12012e8d7c9f58";
 const MODEL_ALIAS = "Qwen3VL-8B-Instruct";
 const MODEL_SHA256 = "67d1659bfe71b89d50b45a4ad1a9e5b997e5bb16ce5da66a6a6167abd569e9e2";
 const SERVER_SHA256 = "cf71ce63369f729a212b61041ffee09ed110c8ee9ff5cc3ca0bdfb170ace5a52";
 
 export type LocalRndQaMetadata = {
-  provider: "local-qwen3-vl";
+  provider: "local-qwen3-vl" | "local-smolvlm2";
   modelAlias: string;
   modelSha256: string;
   serverSha256: string;
@@ -50,6 +53,8 @@ type EvaluationResponse = {
 
 type LocalQaDependencies = {
   ensureQwen?: () => Promise<void>;
+  ensureIndependent?: () => Promise<void>;
+  independent?: boolean;
   fetchImpl?: typeof fetch;
   now?: () => number;
 };
@@ -74,7 +79,9 @@ async function evaluate<T>(
   let sheet: Awaited<ReturnType<typeof createRndQaComparisonSheet>>;
   try { sheet = await createRndQaComparisonSheet(sourceBuffer, generatedBuffer); }
   catch { throw new LocalRndQaError("RND_LOCAL_QA_INVALID_RESPONSE", "Local QA could not prepare the source/generated comparison image."); }
-  const ensureQwen = dependencies.ensureQwen ?? ensureLocalQwenRuntime;
+  const independent = pass === "FINAL_ADVERSARIAL" && dependencies.independent === true;
+  const alias = independent ? INDEPENDENT_ALIAS : MODEL_ALIAS;
+  const ensureQwen = independent ? dependencies.ensureIndependent ?? ensurePilotIndependentRuntime : dependencies.ensureQwen ?? ensureLocalQwenRuntime;
   try {
     await ensureQwen();
   } catch (error) {
@@ -94,13 +101,13 @@ async function evaluate<T>(
   const started = now();
   let response: Response;
   try {
-    response = await fetchImpl(QWEN_API, {
+    response = await fetchImpl(independent ? INDEPENDENT_API : QWEN_API, {
       method: "POST",
       headers: { "content-type": "application/json" },
       cache: "no-store",
       signal: AbortSignal.timeout(120_000),
       body: JSON.stringify({
-        model: MODEL_ALIAS,
+        model: alias,
         messages: [{
           role: "user",
           content: [
@@ -110,7 +117,7 @@ async function evaluate<T>(
         }],
         temperature: 0,
         seed: 71,
-        max_tokens: 192,
+        max_tokens: independent ? 384 : 192,
         stream: false,
         response_format: { type: "json_schema", json_schema: { name: pass === "PRIMARY" ? "rnd_qa" : "rnd_final_verification", strict: true, schema: pass === "PRIMARY" ? RND_QA_JSON_SCHEMA : RND_FINAL_VERIFICATION_JSON_SCHEMA } },
       }),
@@ -137,9 +144,9 @@ async function evaluate<T>(
   }
 
   const metadata: LocalRndQaMetadata = {
-    provider: "local-qwen3-vl",
-    modelAlias: MODEL_ALIAS,
-    modelSha256: MODEL_SHA256,
+    provider: independent ? "local-smolvlm2" : "local-qwen3-vl",
+    modelAlias: alias,
+    modelSha256: independent ? INDEPENDENT_SHA : MODEL_SHA256,
     serverSha256: SERVER_SHA256,
     pass,
     latencyMs: Math.max(0, now() - started),

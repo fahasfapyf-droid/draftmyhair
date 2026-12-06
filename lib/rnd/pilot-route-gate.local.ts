@@ -13,10 +13,11 @@ export async function pilotIdentity() {
 }
 export async function pilotWorkerGate(request: Request, preclaim = false) {
   if (!pilotScopeExact() || !pilotExecutionAllowed() || process.env.RND_PILOT_STAGE_ENABLED !== "0" ||
-      process.env.RND_PILOT_SOURCE_CONFIRMED !== "1") return reply("RND_PILOT_GENERATION_LOCKED",409);
+      process.env.RND_PILOT_SOURCE_CONFIRMED !== "1" || process.env.RND_PILOT_WORKER_ENABLED !== "1") return reply("RND_PILOT_GENERATION_LOCKED",409);
   if (request.headers.get("x-rnd-worker-id") !== pilotWorkerId ||
       request.headers.get("x-rnd-worker-protocol") !== "2" || request.headers.has("x-rnd-transport"))
     return reply("RND_PILOT_WORKER_SCOPE",403);
+  if (request.headers.get("x-rnd-pilot-policy") !== "independent-qa-review-v1") return reply("RND_PILOT_WORKER_POLICY",409);
   const denied = await pilotIdentity(); if (denied) return denied;
   if (preclaim) {
     const job = await prisma.rnDJob.findUnique({where:{id:pilotJobId},include:{target:{include:{campaign:true}},attempts:{select:{id:true}}}});

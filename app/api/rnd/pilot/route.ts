@@ -25,6 +25,21 @@ export async function GET(request?:Request) {
     try { await prisma.$transaction(async tx=>{await acquirePilotStageLock(tx)},{timeout:10000}); } catch { lock="RND_PILOT_STAGE_LOCK_FAILED"; }
     return reply({source,lock,generationLocked:true},source==="PASS"&&lock==="PASS"?200:409);
   }
+  const mode=request ? new URL(request.url).searchParams.get("review") : null;
+  if(mode!==null){
+    if(process.env.RND_PILOT_GENERATION_ENABLED!=="0" || process.env.RND_PILOT_STAGE_ENABLED!=="0" || process.env.RND_PILOT_WORKER_ENABLED!=="0")return reply({code:"RND_PILOT_REVIEW_LOCKED"},409);
+    const reviewed=await prisma.rnDJob.findUnique({where:{id:pilotJobId},include:{attempts:{where:{attemptNumber:1},include:{artifact:true}},target:{select:{targetKey:true,sourceAssetId:true}}}});
+    if(!reviewed || reviewed.target.targetKey!=="italian-bob" || reviewed.target.sourceAssetId!=="cmxbzrt8e0000ml02qxnp1qa3" || !["HUMAN_APPROVAL","FAILED"].includes(reviewed.status) || reviewed.attemptCount!==1 || reviewed.attempts.length!==1)return reply({code:"RND_PILOT_REVIEW_NOT_READY"},409);
+    const attempt=reviewed.attempts[0];
+    if(mode==="1")return reply({jobId:reviewed.id,status:reviewed.status,attemptId:attempt.id,attemptNumber:attempt.attemptNumber,verdict:attempt.verdict,overallScore:attempt.overallScore,qa:attempt.qaJson,artifactAvailable:!!attempt.artifact,hindsightRetention:"DEFERRED",publicationAllowed:false});
+    if(mode!=="source"&&mode!=="artifact")return reply({code:"RND_PILOT_REVIEW_REQUEST"},400);
+    try{
+      const a=attempt.artifact;
+      if(mode==="artifact"&&(!a||a.kind!=="GENERATED"||!a.checksum||!["image/jpeg","image/png","image/webp"].includes(a.mimeType)))return reply({code:"RND_PILOT_REVIEW_ARTIFACT_UNAVAILABLE"},404);
+      const bytes=mode==="source"?await readPilotPrivateAsset(pilotSourceKey,pilotSourceChecksum,pilotSourceSize):await readPilotPrivateAsset(a!.storageKey,a!.checksum!,a!.fileSize);
+      return new Response(new Uint8Array(bytes),{headers:{"content-type":mode==="source"?"image/jpeg":a!.mimeType,"cache-control":"private, no-store","x-content-type-options":"nosniff"}});
+    }catch{return reply({code:"RND_PILOT_REVIEW_READ_FAILED"},409);}
+  }
   const rows=await prisma.hairstyle.findMany();
   const plan=catalogReconciliation(rows);
   const job=await prisma.rnDJob.findUnique({where:{id:pilotJobId},select:{id:true,status:true,attemptCount:true,maxGenerationAttempts:true}});

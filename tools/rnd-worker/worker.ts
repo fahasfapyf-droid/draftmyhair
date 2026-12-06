@@ -1,6 +1,6 @@
 import { chromium, type BrowserContext, type Page } from "playwright";
 import { extractTargetedRefinement, optimizePromptRefinement, type PromptOptimizationMetadata } from "./local-gemma-optimizer.js";
-import { ensureLocalGemmaRuntime, ensureLocalHindsightRuntime, ensureLocalQwenRuntime } from "./local-model-runtime.js";
+import { ensureLocalGemmaRuntime, ensureLocalHindsightRuntime, ensureLocalQwenRuntime, ensurePilotQwenRuntime, stopPilotVisionRuntimes } from "./local-model-runtime.js";
 import { withLocalHindsightRuntime } from "./model-runtime-coordinator.js";
 import { LocalRndQaError, runLocalRndFinalVerification, runLocalRndQa } from "./local-qa.js";
 import { assertReady, captureGeneratedImage, freshChat, GeminiConversationError, GeminiModelSelectionError, GeminiProfileExhaustedError, monitorGeminiPage, openImageGenerationMode, openGemini, prepareGeminiSubmission, selectGemini4Neon, submitPrompt, uploadReference, verifyGemini4Neon, waitForGeneratedImage } from "./gemini-page.js";
@@ -122,7 +122,7 @@ async function api(pathname: string, init: RequestInit = {}) {
   const headers = new Headers(init.headers);
   headers.set("Authorization", `Bearer ${WORKER_TOKEN}`);
   headers.set("X-RND-Worker-Id", await workerId());
-  if (PILOT_MODE) headers.set("x-rnd-worker-protocol", RND_WORKER_PROTOCOL_VERSION);
+  if (PILOT_MODE) { headers.set("x-rnd-worker-protocol", RND_WORKER_PROTOCOL_VERSION); headers.set("x-rnd-pilot-policy","independent-qa-review-v1"); }
   return fetch(`${API_BASE}${pathname}`, { ...init, headers, ...(PILOT_MODE ? {redirect:"error" as const} : {}) });
 }
 
@@ -145,7 +145,7 @@ async function assertServer() {
     const hello = await api("/api/rnd/worker/hello",{signal:AbortSignal.timeout(30000)});
     await verifyRndWorkerHello(hello.clone());
     const proof=await hello.json();
-    if (proof.scope!=="isolated"||proof.allowedJobCount!==1||proof.pilotJobId!==PILOT_JOB_ID||proof.pilotMaxAttempts!==1||proof.pilotDatabase!=="dmh_rnd") throw Error("RND_PILOT_SERVER_PROOF_REJECTED");
+    if (proof.scope!=="isolated"||proof.allowedJobCount!==1||proof.pilotJobId!==PILOT_JOB_ID||proof.pilotMaxAttempts!==1||proof.pilotDatabase!=="dmh_rnd"||proof.pilotQaPolicy!=="independent-qa-review-v1") throw Error("RND_PILOT_SERVER_PROOF_REJECTED");
   } else await verifyRndWorkerHello(await api("/api/rnd/worker/hello"));
   console.log(`Connected to R&D worker API ${API_BASE}; protocol ${RND_WORKER_PROTOCOL_VERSION}.`);
 }
@@ -238,6 +238,8 @@ async function retainReportedOutcome(
   payload: Record<string, unknown>,
   response: Record<string, unknown>,
 ) {
+  // First pilot records its report in Neon only. Human review must happen before any learning/retention.
+  if (PILOT_MODE) { console.log("Pilot outcome retention deferred until human review."); return; }
   const action = stringOrNull(response.action);
   const status = stringOrNull(response.status);
   if (status === "QUEUED" || action === "RETRY_QA_INFRASTRUCTURE") return;
@@ -781,8 +783,8 @@ async function main() {
     await closeContextSafely();
     if (localRuntimeSwitchAttempted) {
       try {
-        await ensureLocalQwenRuntime();
-        console.log("Local R&D shutdown restored Qwen visual QA and stopped the Hindsight/Gemma session.");
+        if (PILOT_MODE) { await stopPilotVisionRuntimes(); console.log("Pilot vision runtimes stopped."); }
+        else { await ensureLocalQwenRuntime(); console.log("Local R&D shutdown restored Qwen visual QA and stopped the Hindsight/Gemma session."); }
       } catch (error) {
         console.error("Qwen runtime restoration after worker shutdown failed: " + (error instanceof Error ? error.message : String(error)));
         throw error;
@@ -795,12 +797,17 @@ async function main() {
     await mkdir(OUTPUT_DIR, { recursive: true });
     console.log(`DMH R&D worker ${await workerId()} starting.`);
     console.log(`API: ${API_BASE}`);
-    const hindsightConfig = await initializeLocalHindsight();
-    localRuntimeSwitchAttempted = true;
-    await ensureLocalHindsightRuntime();
-    await verifyLocalHindsight();
-    console.log("Local Hindsight verified at 127.0.0.1:8888; bank " + hindsightConfig.bankId + ".");
-    if (!PILOT_MODE) await assertServer();
+    if (!PILOT_MODE) {
+      const hindsightConfig = await initializeLocalHindsight();
+      localRuntimeSwitchAttempted = true;
+      await ensureLocalHindsightRuntime();
+      await verifyLocalHindsight();
+      console.log("Local Hindsight verified at 127.0.0.1:8888; bank " + hindsightConfig.bankId + ".");
+      await assertServer();
+    } else {
+      localRuntimeSwitchAttempted = true;
+      console.log("Pilot: Hindsight and automatic refinement deferred until human review.");
+    }
 
     let geminiProfile = await selectGeminiProfile();
     geminiProfileForStatus = geminiProfile;
@@ -976,7 +983,7 @@ async function evaluateAndReportLocalQa(
     qa: Awaited<ReturnType<typeof runLocalRndQa>>["qa"];
     finalVerification: Awaited<ReturnType<typeof runLocalRndFinalVerification>>["finalVerification"] | null;
     localQa: {
-      verificationMode: "same-model-second-pass";
+      verificationMode: "same-model-second-pass" | "independent-smolvlm2";
       primary: Awaited<ReturnType<typeof runLocalRndQa>>["metadata"];
       final: Awaited<ReturnType<typeof runLocalRndFinalVerification>>["metadata"] | null;
     };
@@ -991,7 +998,7 @@ async function evaluateAndReportLocalQa(
       throw new LocalRndQaError("RND_LOCAL_QA_INFRASTRUCTURE", "Local QA could not read the original and generated image files.");
     }
 
-    const primary = await runLocalRndQa(sourceBuffer, generatedBuffer, job.currentPrompt);
+    const primary = await runLocalRndQa(sourceBuffer, generatedBuffer, job.currentPrompt, PILOT_MODE ? {ensureQwen:ensurePilotQwenRuntime} : {});
     const firstGatePass =
       primary.qa.verdict === "APPROVE" &&
       primary.qa.overall >= 9.5 &&
@@ -1003,14 +1010,14 @@ async function evaluateAndReportLocalQa(
       primary.qa.artifacts === "NONE";
 
     const final = firstGatePass
-      ? await runLocalRndFinalVerification(sourceBuffer, generatedBuffer, job.currentPrompt)
+      ? await runLocalRndFinalVerification(sourceBuffer, generatedBuffer, job.currentPrompt, {independent:PILOT_MODE})
       : null;
 
     evaluation = {
       qa: primary.qa,
       finalVerification: final?.finalVerification ?? null,
       localQa: {
-        verificationMode: "same-model-second-pass",
+        verificationMode: PILOT_MODE ? "independent-smolvlm2" : "same-model-second-pass",
         primary: primary.metadata,
         final: final?.metadata ?? null,
       },
