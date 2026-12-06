@@ -1,4 +1,5 @@
 import { get, put } from "@vercel/blob";
+import { getVercelOidcToken } from "@vercel/oidc";
 import { prisma } from "@/lib/prisma";
 import { verifyPreviewIdentity, isExactPreviewScope } from "./preview-identity";
 import { resolveRndWorkerJobScope } from "./worker-job-scope";
@@ -16,30 +17,31 @@ function error(status: number, code: string) {
   return Response.json({ code }, { status });
 }
 
-// Pin OIDC access to the verified private dmh-rnd-artifacts store; never fall back to the prompt-lab token.
-function transportBlobCredentials(request: Request) {
-  const oidcToken = request.headers.get("x-vercel-oidc-token")?.trim();
+// Resolve the request-scoped Vercel OIDC token and pin it to the private R&D store.
+async function transportBlobCredentials() {
+  let oidcToken: string;
+  try { oidcToken = (await getVercelOidcToken()).trim(); } catch { return null; }
   const storeId = process.env.BLOB_READ_WRITE_TOKEN_STORE_ID?.trim();
   if (!oidcToken || storeId !== transportBlobStoreId) return null;
   return { oidcToken, storeId };
 }
 
-async function transportGate(request: Request) {
+async function transportGate() {
   if (!transportScope()) return error(404, "RND_TRANSPORT_SCOPE");
-  if (!transportBlobCredentials(request)) return error(503, "RND_TRANSPORT_STORAGE_UNCONFIGURED");
+  if (!await transportBlobCredentials()) return error(503, "RND_TRANSPORT_STORAGE_UNCONFIGURED");
   const identity = await verifyPreviewIdentity();
   return identity.ok ? null : identity;
 }
 
-export async function adminTransport(request: Request, admin?: string) {
-  const denied = await transportGate(request);
+export async function adminTransport(admin?: string) {
+  const denied = await transportGate();
   if (denied) return denied;
   const job = admin ? await enqueueTransport(prisma, admin) : await readTransport(prisma);
   return Response.json({ job }, { headers: { "cache-control": "no-store" } });
 }
 
-async function storeAndRead(key: string, request: Request) {
-  const credentials = transportBlobCredentials(request);
+async function storeAndRead(key: string) {
+  const credentials = await transportBlobCredentials();
   if (!credentials) throw new Error("The verified R&D Blob OIDC connection is unavailable.");
   const object = await put(key, transportBytes, { ...credentials, access: "private", contentType: "application/json",
     allowOverwrite: true, addRandomSuffix: false });
@@ -72,7 +74,7 @@ export async function workerTransport(request: Request, action: "claim" | "heart
   const owner = h.get("x-rnd-worker-id")?.trim();
   if (h.get(transportHeader) !== transportCapability || h.get("x-rnd-worker-protocol") !== RND_WORKER_PROTOCOL_VERSION ||
       !owner || owner.length > 128 || h.get("x-rnd-job-id") !== transportId) return error(409, "RND_TRANSPORT_PROTOCOL");
-  const denied = await transportGate(request);
+  const denied = await transportGate();
   if (denied) return denied;
   if (action === "claim") return Response.json({job: await claimTransport(prisma, owner)});
   const generation = h.get("x-rnd-claim-generation") ?? "";
@@ -81,7 +83,7 @@ export async function workerTransport(request: Request, action: "claim" | "heart
   const lease = { owner, generation };
   if (action === "artifacts") {
     if (!await matchesFixture(request)) return error(422, "RND_TRANSPORT_FIXTURE");
-    if (await recordTransportArtifact(prisma, lease, (key) => storeAndRead(key, request))) return Response.json({ checksum: transportChecksum });
+    if (await recordTransportArtifact(prisma, lease, storeAndRead)) return Response.json({ checksum: transportChecksum });
   } else if (action === "heartbeat") {
     if (await heartbeatTransport(prisma, lease)) return Response.json({ ok: true });
   } else if (h.get("x-rnd-artifact-sha256") === transportChecksum) {

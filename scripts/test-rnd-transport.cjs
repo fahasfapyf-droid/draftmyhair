@@ -29,7 +29,7 @@ test("Preview transport routes, SQL fences, and one-shot client", async (t) => {
     RND_DATABASE_EXPECTED_DATABASE: "dmh_rnd", RND_DATABASE_EXPECTED_ROLE: "dmh_rnd_app",
     DATABASE_URL: `postgres://dmh_rnd_app:fixture@${host}/dmh_rnd`, RND_WORKER_ISOLATED_JOB_ID: id,
     RND_WORKER_ISOLATED_JOB_IDS: "", RND_WORKER_TOKEN: "fixture", RND_PRODUCER_TOKEN: "producer-fixture",
-    BLOB_READ_WRITE_TOKEN_STORE_ID: "store_ErwFOk17AEWS4n1e",
+    BLOB_READ_WRITE_TOKEN_STORE_ID: "store_ErwFOk17AEWS4n1e", TEST_VERCEL_OIDC_TOKEN: "oidc-fixture",
   });
   let dbIdentity = {database_name: "dmh_rnd", role_name: "dmh_rnd_app"};
   let admin = true, corrupt = false, expireDuringRead = false, writes = 0;
@@ -47,6 +47,7 @@ test("Preview transport routes, SQL fences, and one-shot client", async (t) => {
   const mocks = {
     "@/auth": {auth: async () => admin ? {user: {id: "admin", role: "ADMIN"}} : null},
     "@/lib/prisma": { prisma },
+    "@vercel/oidc": { getVercelOidcToken: async () => { if (!process.env.TEST_VERCEL_OIDC_TOKEN) throw new Error("OIDC unavailable"); return process.env.TEST_VERCEL_OIDC_TOKEN; } },
     "@/lib/rnd/prompt": { buildRndPrompt: async () => ({ prompt: "fixture", diagnostics: {} }) },
     "@/lib/rnd/autonomous-prompt": { generateAutonomousPrompt: async () => ({ prompt: "fixture", diagnostics: {} }) },
     "@/lib/rnd/blob-storage": { requireRndBlobToken: () => "test-store" },
@@ -85,7 +86,7 @@ test("Preview transport routes, SQL fences, and one-shot client", async (t) => {
   new Function("require", "exports", "module", compiled.outputFiles[0].text)(
     name => Object.hasOwn(mocks, name) ? mocks[name] : require(name), routes, {exports: routes});
   const headers = { authorization: "Bearer fixture", "x-rnd-worker-id": "worker-a", "x-rnd-job-id": id,
-    "x-rnd-worker-protocol": "2", "x-rnd-transport": "json-receipt-v1", "x-vercel-oidc-token": "oidc-fixture", "content-type": "application/json" };
+    "x-rnd-worker-protocol": "2", "x-rnd-transport": "json-receipt-v1", "content-type": "application/json" };
   function request(action, h=headers, body, method="POST", search="") {
     return routes[action][method](new Request(origin + "/" + action + search, {method, headers:h, body}));
   }
@@ -95,9 +96,10 @@ test("Preview transport routes, SQL fences, and one-shot client", async (t) => {
     process.env.VERCEL_ENV="production"; assert.equal((await enqueue()).status,404); process.env.VERCEL_ENV="preview";
     process.env.RND_WORKER_ISOLATED_JOB_IDS=id+",another"; assert.equal((await enqueue()).status,404);
     process.env.RND_WORKER_ISOLATED_JOB_IDS="";
-    const noOidcHeaders = {...headers}; delete noOidcHeaders["x-vercel-oidc-token"];
+    delete process.env.TEST_VERCEL_OIDC_TOKEN;
     process.env.BLOB_READ_WRITE_TOKEN = "wrong-prompt-lab-store-token";
-    assert.equal((await request("admin",noOidcHeaders,JSON.stringify({purpose:"CONNECTION_TEST"}))).status,503);
+    assert.equal((await enqueue()).status,503);
+    process.env.TEST_VERCEL_OIDC_TOKEN = "oidc-fixture";
     process.env.BLOB_READ_WRITE_TOKEN_STORE_ID = "store_ZjSA3cZUbKwe6YuA";
     assert.equal((await enqueue()).status,503);
     process.env.BLOB_READ_WRITE_TOKEN_STORE_ID = "store_ErwFOk17AEWS4n1e";
@@ -169,16 +171,14 @@ test("Preview transport routes, SQL fences, and one-shot client", async (t) => {
     const calls=[]; let terminal;
     const receipt=await routes.client.runTransport(async (url,init) => {
       const action=new URL(url).pathname.split("/").pop(); calls.push(action);
-      // Vercel injects this request-scoped token; the Windows worker never supplies it.
-      const runtimeHeaders = new Headers(init.headers);
-      runtimeHeaders.set("x-vercel-oidc-token","oidc-fixture");
-      const response=await request(action,runtimeHeaders,init.body,init.method);
+      // The Vercel OIDC helper resolves request context; the Windows worker never supplies a token.
+      const response=await request(action,init.headers,init.body,init.method);
       if(action==="artifacts"){
-        const replay=await request(action,runtimeHeaders,init.body);
+        const replay=await request(action,init.headers,init.body);
         assert.deepEqual(await replay.json(),await response.clone().json());
       }
       if(action==="report" && !terminal) {
-        terminal=new Headers(runtimeHeaders);
+        terminal=new Headers(init.headers);
         throw new Error("Simulated lost response after commit");
       }
       return response;
