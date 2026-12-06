@@ -43,6 +43,7 @@ export function RndRunBuilder() {
   const [cohort, setCohort] = useState("");
   const [runName, setRunName] = useState("");
   const [notice, setNotice] = useState("");
+  const [transportEnabled, setTransportEnabled] = useState(false);
   const [busy, setBusy] = useState(false);
   const [uploadOpen, setUploadOpen] = useState(false);
   const [metadataOpen, setMetadataOpen] = useState(false);
@@ -56,14 +57,28 @@ export function RndRunBuilder() {
   const [file, setFile] = useState<File | null>(null);
 
   async function load() {
-    const [s, t] = await Promise.all([
-      fetch("/api/rnd/dashboard/sources", { cache: "no-store" }),
-      fetch("/api/rnd/dashboard/run", { cache: "no-store" }),
-    ]);
-    const sb = await s.json();
+    const t = await fetch("/api/rnd/dashboard/run", { cache: "no-store" });
     const tb = await t.json();
+    setTransportEnabled(tb.transportEnabled === true);
+    if (tb.transportEnabled === true) return;
+    const s = await fetch("/api/rnd/dashboard/sources", { cache: "no-store" });
+    const sb = await s.json();
     setSources(Array.isArray(sb.sources) ? sb.sources : []);
     setStyles(Array.isArray(tb.styles) ? tb.styles : []);
+  }
+
+  async function connectionTest(create: boolean) {
+    setBusy(true);
+    try {
+      const response = await fetch("/api/rnd/dashboard/run" + (create ? "" : "?purpose=CONNECTION_TEST"),
+        create ? { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ purpose: "CONNECTION_TEST" }) }
+          : { cache: "no-store" });
+      if (!response.ok) throw new Error("Connection test request failed (HTTP " + response.status + ").");
+      const { job } = await response.json();
+      setNotice(job ? [job.id, job.state, job.checksum].filter(Boolean).join(" | ") : "No connection test queued.");
+    } catch (error) {
+      setNotice(error instanceof Error ? error.message : "Connection test unavailable.");
+    } finally { setBusy(false); }
   }
 
   useEffect(() => { void load(); }, []);
@@ -139,6 +154,14 @@ export function RndRunBuilder() {
     } finally { setBusy(false); }
   }
 
+  if (transportEnabled) return (
+    <section className="space-y-3 rounded-xl border border-border p-5">
+      <h2>Worker connection test</h2>
+      <button type="button" disabled={busy} onClick={() => void connectionTest(true)}>Queue connection test</button>
+      <button type="button" disabled={busy} onClick={() => void connectionTest(false)}>Read receipt</button>
+      <p role="status">{notice}</p>
+    </section>
+  );
   return (
     <div className="space-y-6">
       {notice ? <div className="rounded-lg border border-border bg-card p-4 text-sm">{notice}</div> : null}

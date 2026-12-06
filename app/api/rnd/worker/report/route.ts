@@ -130,6 +130,10 @@ function validateLocalQaMetadata(
 export async function POST(request: Request) {
   const authResponse = requireRndWorker(request.headers.get("authorization"));
   if (authResponse) return authResponse;
+  if (request.headers.has("x-rnd-transport")) {
+    const { workerTransport } = await import("@/lib/rnd/transport-api");
+    return workerTransport(request, "report");
+  }
 
   const body = (await request.json().catch(() => null)) as ReportBody | null;
   if (!body) return NextResponse.json({ error: "Invalid JSON body" }, { status: 400 });

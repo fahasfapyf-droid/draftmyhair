@@ -1,3 +1,5 @@
+import { isTransportDeployment, transportId } from "./transport-contract";
+
 export type RndWorkerJobScope =
   | { kind: "unrestricted" }
   | { kind: "isolated"; jobIds: string[] }
@@ -46,6 +48,8 @@ export function checkRndWorkerJobScope(
   jobId: unknown,
   env: NodeJS.ProcessEnv = process.env,
 ): { ok: true } | { ok: false; status: 403 | 503; code: string } {
+  if (isTransportDeployment(env)) return { ok: false, status: 403, code: "RND_TRANSPORT_DEPLOYMENT" };
+  if (env.VERCEL_ENV === "preview" && jobId === transportId) return { ok: false, status: 403, code: "RND_TRANSPORT_JOB" };
   const scope = resolveRndWorkerJobScope(env);
   if (scope.kind === "invalid") {
     return { ok: false, status: 503, code: scope.code };
@@ -54,6 +58,10 @@ export function checkRndWorkerJobScope(
     return { ok: false, status: 403, code: "RND_WORKER_JOB_SCOPE_MISMATCH" };
   }
   return { ok: true };
+}
+
+export function containsTransportJob(scope: RndWorkerJobScope) {
+  return scope.kind === "isolated" && scope.jobIds.includes(transportId);
 }
 
 export function rndWorkerJobScopeWhere(scope: RndWorkerJobScope = resolveRndWorkerJobScope()) {

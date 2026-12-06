@@ -6,6 +6,7 @@ import { requireRndProducer } from "@/lib/rnd/producer-auth";
 import { requireRndBlobToken } from "@/lib/rnd/blob-storage";
 import { configuredProducerGenerationBudget } from "@/lib/rnd/retry-policy";
 import { buildRndPrompt } from "@/lib/rnd/prompt";
+import { isTransportDeployment } from "@/lib/rnd/transport-contract";
 
 export const runtime = "nodejs";
 const MAX_SOURCE_BYTES = 15 * 1024 * 1024;
@@ -13,6 +14,7 @@ const MAX_SOURCE_BYTES = 15 * 1024 * 1024;
 export async function POST(request: Request) {
   const auth = requireRndProducer(request);
   if (auth) return auth;
+  if (isTransportDeployment()) return NextResponse.json({ code: "RND_TRANSPORT_DEPLOYMENT" }, { status: 409 });
 
   const form = await request.formData().catch(() => null);
   const image = form?.get("image");

@@ -3,6 +3,7 @@
   "version": "2.0.0",
   "private": true,
   "scripts": {
+    "test:rnd-transport": "node --test scripts/test-rnd-transport.cjs",
     "compile:prompts": "tsx scripts/compile-prompts.ts && tsx scripts/compile-style-prompts.ts",
     "predev": "npm run compile:prompts",
     "dev": "next dev",
@@ -36,6 +37,7 @@
     "zod": "^4.4.3"
   },
   "devDependencies": {
+    "@electric-sql/pglite": "0.3.14",
     "@eslint/eslintrc": "^3.3.6",
     "@types/argon2": "^0.14.1",
     "@types/node": "^20.0.0",

@@ -1,5 +1,6 @@
 import { configuredGenerationBudget, generationBudget } from "@/lib/rnd/retry-policy";
-import { resolveRndWorkerJobScope, rndWorkerJobScopeWhere } from "@/lib/rnd/worker-job-scope";
+import { containsTransportJob, resolveRndWorkerJobScope, rndWorkerJobScopeWhere } from "@/lib/rnd/worker-job-scope";
+import { isTransportDeployment } from "@/lib/rnd/transport-contract";
 import { NextResponse } from "next/server";
 import { randomUUID } from "node:crypto";
 import { prisma } from "@/lib/prisma";
@@ -10,6 +11,12 @@ export const runtime = "nodejs";
 export async function POST(request: Request) {
   const authResponse = requireRndWorker(request.headers.get("authorization"));
   if (authResponse) return authResponse;
+  if (request.headers.has("x-rnd-transport")) {
+    const { workerTransport } = await import("@/lib/rnd/transport-api");
+    return workerTransport(request, "claim");
+  }
+  if (isTransportDeployment())
+    return NextResponse.json({ code: "RND_TRANSPORT_CAPABILITY_REQUIRED" }, { status: 409 });
   if (request.headers.get("x-rnd-worker-protocol") !== RND_WORKER_PROTOCOL_VERSION) {
     return NextResponse.json({ code: "RND_WORKER_PROTOCOL_REQUIRED" }, { status: 409 });
   }
@@ -19,6 +26,8 @@ export async function POST(request: Request) {
   try { globalBudget = configuredGenerationBudget(); } catch { return NextResponse.json({ code: "RND_INVALID_ATTEMPT_BUDGET" }, { status: 503 }); }
   const workerId = request.headers.get("x-rnd-worker-id")?.trim() || randomUUID();
   const scope = resolveRndWorkerJobScope();
+  if (process.env.VERCEL_ENV === "preview" && containsTransportJob(scope))
+    return NextResponse.json({ code: "RND_TRANSPORT_CAPABILITY_REQUIRED" }, { status: 409 });
   const jobIdFilter = rndWorkerJobScopeWhere(scope);
   if (!jobIdFilter) return NextResponse.json({ code: scope.kind === "invalid" ? scope.code : "RND_WORKER_JOB_SCOPE_INVALID" }, { status: 503 });
   const isolatedScope = scope.kind === "isolated";

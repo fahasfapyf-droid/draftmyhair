@@ -57,6 +57,12 @@ RND_WORKER_ID_FILE=C:\path\to\.rnd-worker-id
 
 Do not commit `.env`, the worker ID file, `profiles.json`, `profile-state.json`, generated images, or any Chrome profile.
 
+## Transport-only connection test
+
+For Milestone 1, use `start-rnd-transport.cmd`, not `start-rnd-worker.cmd`. The transport launcher forces `RND_WORKER_MODE=transport` before invoking the existing start command. `start.ts` then imports only `transport-worker.ts` and exits after one JSON receipt attempt. This path does not initialize Playwright/Chrome, Qwen, Gemma, or Hindsight and does not generate an image.
+
+Do not launch it until the fresh-batch Preview has its verified Vercel OIDC context, `BLOB_READ_WRITE_TOKEN_STORE_ID` resolves to the private `dmh-rnd-artifacts` store, the live Neon identity is verified, and the Preview SQL table has been applied to that isolated database. The hosted transport API uses OIDC for Blob access; the Windows worker needs only the approved Preview origin and existing `RND_WORKER_TOKEN` in `.env`. Do not copy secrets into source control or chat.
+
 ## Isolated one-shot execution
 
 For a controlled R&D test, use the single-job allowlist rather than relying on

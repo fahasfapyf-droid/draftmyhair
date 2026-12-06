@@ -5,6 +5,7 @@ import { put } from "@vercel/blob";
 import { auth } from "@/auth";
 import { prisma } from "@/lib/prisma";
 import { buildRndPrompt } from "@/lib/rnd/prompt";
+import { isTransportDeployment } from "@/lib/rnd/transport-contract";
 
 const SOURCE_URL =
   "https://www.draftmyhair.com/portfolio/bob/french-bob-before.webp";
@@ -69,6 +70,7 @@ export async function GET() {
 export async function POST() {
   const session = await requireAdmin();
   if (!session) return NextResponse.json({ error: "Forbidden" }, { status: 403 });
+  if (isTransportDeployment()) return NextResponse.json({ code: "RND_TRANSPORT_DEPLOYMENT" }, { status: 409 });
 
   const built = await buildRndPrompt({ promptKey: PROMPT_KEY, promptVersion: RND_PROMPT_VERSION });
 

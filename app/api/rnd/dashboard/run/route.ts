@@ -1,3 +1,5 @@
+import { adminTransport } from "@/lib/rnd/transport-api";
+import { isTransportDeployment, transportPurpose } from "@/lib/rnd/transport-contract";
 import { NextResponse } from "next/server";
 import { auth } from "@/auth";
 import { prisma } from "@/lib/prisma";
@@ -5,9 +7,15 @@ import { generateAutonomousPrompt } from "@/lib/rnd/autonomous-prompt";
 
 export const runtime = "nodejs";
 
-export async function GET() {
+export async function GET(request: Request) {
   const session = await auth();
   if (!session?.user?.id || session.user.role !== "ADMIN") return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
+  const transportRequest = new URL(request.url).searchParams.get("purpose") === transportPurpose;
+  if (isTransportDeployment()) {
+    if (transportRequest) return adminTransport();
+    return NextResponse.json({ styles: [], transportEnabled: true }, { headers: { "Cache-Control": "no-store" } });
+  }
+  if (transportRequest) return adminTransport();
   const styles = await prisma.hairstyle.findMany({
     where: { isActive: true },
     orderBy: [{ serviceType: "asc" }, { displayOrder: "asc" }, { name: "asc" }],
@@ -20,6 +28,18 @@ export async function POST(request: Request) {
   const session = await auth();
   if (!session?.user?.id || session.user.role !== "ADMIN") return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
   const body = await request.json().catch(() => null);
+  if (isTransportDeployment()) {
+    if (!body || typeof body !== "object" || Array.isArray(body) || body.purpose !== transportPurpose)
+      return NextResponse.json({ error: "This Preview branch accepts connection tests only." }, { status: 409 });
+    if (Object.keys(body).length !== 1)
+      return NextResponse.json({ error: "Connection tests accept only purpose." }, { status: 400 });
+    return adminTransport(session.user.id);
+  }
+  if (body?.purpose === transportPurpose) {
+    if (!body || typeof body !== "object" || Array.isArray(body) || Object.keys(body).length !== 1)
+      return NextResponse.json({ error: "Connection tests accept only purpose." }, { status: 400 });
+    return adminTransport(session.user.id);
+  }
   type Assignment = { styleId: string; sourceAssetId: string };
   const rawAssignments: unknown[] = Array.isArray(body?.assignments) ? body.assignments : [];
   const assignments: Assignment[] = [];

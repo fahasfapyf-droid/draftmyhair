@@ -60,6 +60,12 @@ function loadRoute(
     },
   };
 
+  const helper = { exports: {} };
+  const helperCode = transformSync(readFileSync("lib/rnd/preview-identity.ts", "utf8"),
+    { loader: "ts", format: "cjs", platform: "node" }).code;
+  new Function("require", "module", "exports", "process", helperCode)(
+    (name: string) => modules[name], helper, helper.exports, { env });
+  modules["@/lib/rnd/preview-identity"] = helper.exports;
   const source = readFileSync("app/api/rnd/worker/identity/route.ts", "utf8");
   const code = transformSync(source, { loader: "ts", format: "cjs", platform: "node" }).code;
   const mockRequire = (name: string) => {

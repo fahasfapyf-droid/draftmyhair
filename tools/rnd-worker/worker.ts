@@ -719,6 +719,9 @@ async function launchGeminiSession(profile: GeminiProfile) {
 }
 
 async function main() {
+  // Direct generation entry points must fail before initializing local services.
+  if (process.env.RND_WORKER_MODE && process.env.RND_WORKER_MODE !== "generation")
+    throw new Error("Use the worker start entry point for transport mode.");
   let statusTimer: ReturnType<typeof setInterval> | null = null;
   let context: BrowserContext | null = null;
   let shutdownRequested = false;
