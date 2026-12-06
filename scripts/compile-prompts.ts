@@ -65,7 +65,9 @@ function readPromptFiles(sourceDir: string, files: string[]): string {
   return files
     .map((file) => {
       const fullPath = path.join(sourceDir, file);
-      const content = fs.readFileSync(fullPath, "utf8").trim();
+      // Keep prompt version IDs stable across Windows (CRLF) and Linux (LF) checkouts.
+      // The established V3_SINGLE version was generated from CRLF prompt bytes.
+      const content = fs.readFileSync(fullPath, "utf8").replace(/\r\n|\n|\r/g, "\r\n").trim();
 
       if (!content.length) {
         throw new Error(`Prompt file is empty:\n${fullPath}`);
