@@ -64,7 +64,7 @@ test("Pilot route integration with offline Prisma and Blob fixtures",async t=>{
     $transaction:async fn=>{
       txCalls++;const next=structuredClone(state);
       const tx={
-        $queryRaw:async(strings,...args)=>{if(args.length!==6)return [];const [id,owner,started,count,aid,number]=args;const job=next.jobs.find(j=>j.id===id);const a=next.attempts.find(a=>a.id===aid&&a.jobId===id&&a.attemptNumber===number);return job&&a&&job.status==="PROCESSING"&&job.leaseOwner===owner&&job.startedAt.getTime()===started.getTime()&&job.leaseExpiresAt>new Date()&&job.attemptCount===count?[{id}]:[]},
+        $queryRaw:async(strings,...args)=>{if(args.length===0){const sql=strings.join("");if(sql.includes("draftmyhair-rnd-italian-bob-pilot")){assert.match(sql,/SELECT true AS locked FROM pg_advisory_xact_lock/);return [{locked:true}]}assert.match(sql,/WITH lock AS .*pg_advisory_xact_lock.*SELECT 1 AS locked FROM lock/);return [{locked:1}]}if(args.length!==6)return [];const [id,owner,started,count,aid,number]=args;const job=next.jobs.find(j=>j.id===id);const a=next.attempts.find(a=>a.id===aid&&a.jobId===id&&a.attemptNumber===number);return job&&a&&job.status==="PROCESSING"&&job.leaseOwner===owner&&job.startedAt.getTime()===started.getTime()&&job.leaseExpiresAt>new Date()&&job.attemptCount===count?[{id}]:[]},
         user:{findFirst:async()=>admin?{id:"fixture-admin"}:null},
         hairstyle:{findMany:async()=>next.styles,createMany:async({data})=>{next.styles.push(...structuredClone(data));return {count:data.length}},findUnique:async({where})=>next.styles.find(r=>r.promptKey===where.promptKey)??null},
         rnDAsset:{findUnique:async({where})=>where.id===source.id?source:null,create:async({data})=>{const a={id:"generated-fixture",...data};next.assets.push(a);return a}},
@@ -133,6 +133,9 @@ test("Pilot route integration with offline Prisma and Blob fixtures",async t=>{
     assert.equal((await m.pilot.POST(req("POST",{purpose:"STAGE_ITALIAN_BOB_PILOT"},{origin:"https://wrong.invalid"}))).status,403);
     assert.equal((await m.pilot.POST(req("POST",{purpose:"STAGE_ITALIAN_BOB_PILOT",jobId:"wrong"}))).status,400);
     assert.deepEqual(state,base());
+    const diag=await m.pilot.GET(req("GET",undefined,{},"?diagnostic=1"));assert.equal(diag.status,200);assert.deepEqual(await diag.json(),{source:"PASS",lock:"PASS",generationLocked:true});assert.deepEqual(state,base());
+    corruptRead=true;const bad=await m.pilot.GET(req("GET",undefined,{},"?diagnostic=1"));assert.equal(bad.status,409);assert.deepEqual(await bad.json(),{source:"RND_PILOT_SOURCE_READ_FAILED",lock:"PASS",generationLocked:true});
+    const refused=await m.pilot.POST(req("POST",{purpose:"STAGE_ITALIAN_BOB_PILOT"}));assert.equal(refused.status,409);assert.equal((await refused.json()).code,"RND_PILOT_SOURCE_READ_FAILED");corruptRead=false;assert.deepEqual(state,base());
     const response=await m.pilot.POST(req("POST",{purpose:"STAGE_ITALIAN_BOB_PILOT"}));assert.equal(response.status,200);
     assert.equal((await response.json()).jobId,c.pilotJobId);
     const status=await (await m.pilot.GET()).json();assert.equal(status.catalog.existing,162);assert.equal(status.job.maxGenerationAttempts,1);assert.equal(status.generationEnabled,false);

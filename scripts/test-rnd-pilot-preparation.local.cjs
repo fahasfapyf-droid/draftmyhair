@@ -49,7 +49,7 @@ test("Separate Preview pilot preparation (offline only)",async t=>{
     $transaction:async fn=>{
       txCalls++;const next=structuredClone(state);
       const tx={
-        $queryRaw:async()=>[],
+        $queryRaw:async(strings)=>{assert.match(strings.join(""),/SELECT true AS locked FROM pg_advisory_xact_lock/);return [{locked:true}];},
         user:{findFirst:async()=>admin?{id:"fixture-admin"}:null},
         hairstyle:{findMany:async()=>next.styles,createMany:async({data})=>{next.styles.push(...structuredClone(data));return {count:data.length}},findUnique:async({where})=>next.styles.find(r=>r.promptKey===where.promptKey)??null},
         rnDAsset:{findUnique:async({where})=>where.id===source.id?source:null},

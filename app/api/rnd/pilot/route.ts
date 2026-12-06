@@ -2,7 +2,7 @@ import { auth } from "@/auth";
 import { prisma } from "@/lib/prisma";
 import { pilotScopeExact, pilotJobId, pilotSourceChecksum, pilotSourceSize } from "@/lib/rnd/pilot-contract.local";
 import { pilotIdentity } from "@/lib/rnd/pilot-route-gate.local";
-import { stagePilot, catalogReconciliation } from "@/lib/rnd/isolated-pilot.local";
+import { stagePilot, catalogReconciliation, acquirePilotStageLock } from "@/lib/rnd/isolated-pilot.local";
 import { pilotSourceKey, readPilotPrivateAsset } from "@/lib/rnd/pilot-storage.local";
 import snapshot from "@/lib/rnd/data/pilot-catalog-snapshot.local.json";
 
@@ -16,8 +16,15 @@ async function adminGate() {
   if(!session?.user?.id||session.user.role!=="ADMIN")return {denied:reply({code:"UNAUTHORIZED"},401)} as const;
   return {adminId:session.user.id} as const;
 }
-export async function GET() {
+export async function GET(request?:Request) {
   const gate=await adminGate();if(gate.denied)return gate.denied;
+  if(request && new URL(request.url).searchParams.get("diagnostic")==="1") {
+    if(process.env.RND_PILOT_GENERATION_ENABLED!=="0" || process.env.RND_PILOT_WORKER_ENABLED==="1")return reply({code:"RND_PILOT_DIAGNOSTIC_LOCKED"},409);
+    let source="PASS",lock="PASS";
+    try { await readPilotPrivateAsset(pilotSourceKey,pilotSourceChecksum,pilotSourceSize); } catch { source="RND_PILOT_SOURCE_READ_FAILED"; }
+    try { await prisma.$transaction(async tx=>{await acquirePilotStageLock(tx)},{timeout:10000}); } catch { lock="RND_PILOT_STAGE_LOCK_FAILED"; }
+    return reply({source,lock,generationLocked:true},source==="PASS"&&lock==="PASS"?200:409);
+  }
   const rows=await prisma.hairstyle.findMany();
   const plan=catalogReconciliation(rows);
   const job=await prisma.rnDJob.findUnique({where:{id:pilotJobId},select:{id:true,status:true,attemptCount:true,maxGenerationAttempts:true}});
@@ -32,8 +39,12 @@ export async function POST(request:Request) {
   if(!origin||origin!==new URL(request.url).origin)return reply({code:"RND_PILOT_ORIGIN"},403);
   const body=await request.json().catch(()=>null);
   if(!body||Object.keys(body).length!==1||body.purpose!=="STAGE_ITALIAN_BOB_PILOT")return reply({code:"RND_PILOT_REQUEST"},400);
-  try {
-    const bytes=await readPilotPrivateAsset(pilotSourceKey,pilotSourceChecksum,pilotSourceSize);
-    return reply(await stagePilot(prisma,gate.adminId,bytes,snapshot));
-  } catch { return reply({code:"RND_PILOT_STAGE_REJECTED"},409); }
+  let bytes:Buffer;
+  try { bytes=await readPilotPrivateAsset(pilotSourceKey,pilotSourceChecksum,pilotSourceSize); }
+  catch { return reply({code:"RND_PILOT_SOURCE_READ_FAILED"},409); }
+  try { return reply(await stagePilot(prisma,gate.adminId,bytes,snapshot)); }
+  catch (error) {
+    const safe=error instanceof Error && /^RND_PILOT_(?:ADMIN|CATALOG_SCOPE|CATALOG_SNAPSHOT|CATALOG_CONFLICT|CATALOG_COLLISION|STYLE|SOURCE|SOURCE_INTEGRITY|STAGE_LOCK|REPLAY_CONFLICT|DATABASE_IDENTITY|DATABASE_CONFIGURATION|DATABASE_SCOPE|SCOPE|STAGE_LOCKED)$/.test(error.message) ? error.message : "RND_PILOT_TRANSACTION_REJECTED";
+    return reply({code:safe},409);
+  }
 }

@@ -75,7 +75,13 @@ export async function verifyPilotDatabase(db: Pick<PrismaClient,"$queryRaw">) {
   if (rows.length!==1 || rows[0].database_name!=="dmh_rnd" || rows[0].role_name!=="dmh_rnd_app") throw Error("RND_PILOT_DATABASE_IDENTITY");
 }
 
-// No live entry point. Caller must explicitly stage, independently of generation authorization.
+// Return a supported boolean instead of a PostgreSQL void result to Prisma.
+export async function acquirePilotStageLock(tx: Pick<Prisma.TransactionClient,"$queryRaw">) {
+  const result=await tx.$queryRaw<Array<{locked:boolean}>>`SELECT true AS locked FROM pg_advisory_xact_lock(hashtext('draftmyhair-rnd-italian-bob-pilot'))`;
+  if(result.length!==1 || result[0].locked!==true) throw Error("RND_PILOT_STAGE_LOCK");
+}
+
+// Caller must explicitly stage, independently of generation authorization.
 export async function stagePilot(db: PrismaClient, adminId: string, sourceBytes: Buffer, snapshot: LocalStyle[]) {
   if (process.env.RND_PILOT_STAGE_ENABLED !== "1" || process.env.RND_PILOT_GENERATION_ENABLED === "1") throw Error("RND_PILOT_STAGE_LOCKED");
   await verifyPilotDatabase(db);
@@ -83,7 +89,7 @@ export async function stagePilot(db: PrismaClient, adminId: string, sourceBytes:
   const built = buildRndPromptFromExport("italian-bob");
   return db.$transaction(async tx=>{
     // Exact staging is serialized; rollback leaves no partial campaign, catalog or job.
-    await tx.$queryRaw`SELECT pg_advisory_xact_lock(hashtext('draftmyhair-rnd-italian-bob-pilot'))`;
+    await acquirePilotStageLock(tx);
     const admin=await tx.user.findFirst({where:{id:adminId,role:"ADMIN",isActive:true,isDeleted:false,emailVerified:{not:null}},select:{id:true}});
     if (!admin) throw Error("RND_PILOT_ADMIN");
     const catalogPlan=await reconcileCatalog(tx,snapshot);
