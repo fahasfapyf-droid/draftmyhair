@@ -107,5 +107,71 @@ module.exports=async function validate(url){
   const mixed=await Promise.all([begin(orig,original,started),grant(0)]);assert.deepEqual(mixed.map(r=>r.status),[200,409]);
   await db.rnDJob.update({where:{id:original},data:{leaseOwner:null,leaseExpiresAt:null,status:"QUEUED"}});
   assert.equal((await grant(1)).status,409);assert.equal(await db.rnDJob.count({where:{id:successor}}),0);pass("original begin wins: recovery remains denied after lease release");
+
+  // Exact uncertain incident fixture; all writes below are to the guarded disposable PostgreSQL.
+  const uncertain="cmxcyui3n0002nu028y5tvbeg", lease=new Date("2026-12-07T07:53:11.880Z"),
+    start2=new Date("2026-12-07T07:45:50.932Z"), intent=new Date("2026-12-07T07:46:11.890Z");
+  const closeBody={purpose:"CLOSE_UNCERTAIN_RECOVERY",incident,attempt:uncertain};
+  const close=i=>admin[i].pilot.POST(req(closeBody));
+  const review=()=>admin[0].pilot.GET(new Request("https://fixture.invalid/api/rnd/pilot?review=incident"));
+  const readJob=()=>db.rnDJob.findUniqueOrThrow({where:{id:successor}});
+  const readAttempt=()=>db.rnDAttempt.findUniqueOrThrow({where:{id:uncertain}});
+  async function seedUncertain(){
+    list=async()=>({blobs:[],hasMore:false});await seed();assert.equal((await grant(0)).status,201);
+    await db.rnDJob.update({where:{id:successor},data:{status:"PROCESSING",startedAt:start2,leaseOwner:worker,leaseExpiresAt:lease}});
+    await db.rnDTarget.update({where:{id:original+"-target"},data:{status:"PROCESSING",currentJobId:successor}});
+    await db.rnDAttempt.create({data:{id:uncertain,jobId:successor,attemptNumber:1,prompt:orig.prompt,promptRevision:"reserved-v2",verdict:"REFINE",generationStartedAt:intent,errorCode:"RND_SUBMISSION_UNCERTAIN"}});
+    const ws={workerState:"STOPPED",currentJobId:null,captureStatus:"FAIL",lastHeartbeatAt:new Date("2026-12-07T08:05:12.401Z")};
+    await db.rnDWorkerStatus.upsert({where:{workerId:worker},create:{workerId:worker,...ws},update:ws});
+  }
+  await seedUncertain();const preservedOriginal=await db.rnDJob.findUniqueOrThrow({where:{id:original}}),preservedAttempt=await readAttempt(),beforeClose=await readJob();
+  assert.equal((await review()).status,409);
+  assert.equal((await exe[0].pilot.POST(req(closeBody))).status,409);
+  assert.equal((await admin[0].pilot.POST(req({...closeBody,attempt:"wrong"}))).status,400);
+  const foreignReq=new Request("https://fixture.invalid/api/rnd/pilot",{method:"POST",headers:{...headers,origin:"https://foreign.invalid"},body:JSON.stringify(closeBody)});
+  assert.equal((await admin[0].pilot.POST(foreignReq)).status,403);
+  assert.deepEqual(await readJob(),beforeClose);pass("uncertain close rejects unlocked scope, wrong attempt, foreign origin and premature review");
+
+  list=async()=>({blobs:[{}],hasMore:false});assert.equal((await close(0)).status,409);
+  list=async()=>{throw Error("denied")};assert.equal((await close(0)).status,409);
+  let hung=false;list=opts=>new Promise((_,reject)=>opts.abortSignal.addEventListener("abort",()=>{hung=true;reject(Error("aborted"))},{once:true}));
+  assert.equal((await close(0)).status,409);assert.ok(hung);
+  assert.deepEqual(await readJob(),beforeClose);pass("uncertain close rejects occupied, failed and hung private listing without mutation");
+
+  list=async()=>({blobs:[],hasMore:false});
+  await db.rnDWorkerStatus.update({where:{workerId:worker},data:{workerState:"ONLINE"}});
+  assert.equal((await close(0)).status,409);
+  await db.rnDWorkerStatus.update({where:{workerId:worker},data:{workerState:"STOPPED"}});
+  await db.rnDJob.update({where:{id:successor},data:{leaseExpiresAt:new Date(Date.now()+60000)}});
+  assert.equal((await close(0)).status,409);
+  await db.rnDJob.update({where:{id:successor},data:{leaseExpiresAt:lease}});
+  await db.rnDAttempt.update({where:{id:uncertain},data:{submittedAt:intent}});
+  assert.equal((await close(0)).status,409);
+  await db.rnDAttempt.update({where:{id:uncertain},data:{submittedAt:null}});
+  assert.equal((await readJob()).status,"PROCESSING");pass("uncertain close rejects live worker, changed lease and later submission evidence");
+
+  await ctl.query("begin");await ctl.query('select id from "RnDJob" where id=$1 for update',[successor]);
+  try{
+    await clients[0].$executeRawUnsafe("SET lock_timeout='400ms'");
+    assert.equal((await close(0)).status,409);
+  }finally{await ctl.query("rollback");await clients[0].$executeRawUnsafe("RESET lock_timeout");}
+  assert.equal((await readJob()).status,"PROCESSING");pass("uncertain close lock timeout preserves reservation");
+
+  await ctl.query('create trigger fixture_failure after update on "RnDTarget" for each row execute function abort_fixture()');
+  try{assert.equal((await close(0)).status,409);}finally{await ctl.query('drop trigger fixture_failure on "RnDTarget"');}
+  assert.equal((await readJob()).status,"PROCESSING");assert.equal((await readJob()).leaseOwner,worker);
+  assert.equal((await db.rnDTarget.findUniqueOrThrow({where:{id:original+"-target"}})).status,"PROCESSING");
+  pass("uncertain close rolls back job write when target update fails");
+
+  const competing=await Promise.all([close(0),close(1),close(2),grant(3),begin(exe[4],successor,start2)]);
+  assert.deepEqual(competing.slice(0,3).map(r=>r.status).sort(),[200,409,409]);assert.equal(competing[3].status,409);assert.equal(competing[4].status,409);
+  const closed=await readJob();assert.equal(closed.status,"FAILED");assert.equal(closed.attemptCount,0);assert.equal(closed.leaseOwner,null);assert.equal(closed.leaseExpiresAt,null);
+  assert.equal(closed.planningDiagnostics.digest,beforeClose.planningDiagnostics.digest);assert.equal(closed.planningDiagnostics.reconciliation.dispatchBlocked,true);
+  assert.deepEqual(await readAttempt(),preservedAttempt);assert.deepEqual(await db.rnDAttempt.findUnique({where:{id:incident}}),originalAttempt);assert.deepEqual(await db.rnDJob.findUnique({where:{id:original}}),preservedOriginal);
+  assert.equal((await db.rnDTarget.findUniqueOrThrow({where:{id:original+"-target"}})).status,"FAILED");
+  assert.equal((await close(0)).status,409);assert.equal((await grant(0)).status,409);assert.equal((await claim(1)).status,409);
+  const terminal=await review();assert.equal(terminal.status,200);const disposition=await terminal.json();assert.equal(disposition.submissionStatus,"UNKNOWN");assert.equal(disposition.dispatchBlocked,true);assert.equal(disposition.recordedGenerationAttempts,0);assert.equal(disposition.artifactAvailable,false);assert.equal(disposition.publicationAllowed,false);
+  assert.ok(!JSON.stringify(disposition).includes(beforeClose.planningDiagnostics.digest));assert.equal((await admin[0].pilot.GET(new Request("https://fixture.invalid/api/rnd/pilot?review=1"))).status,409);
+  pass("three terminal closers race grant/begin: one close, no redispatch; original and successor attempt unchanged, review is incident-only");
  }finally{await Promise.all(clients.map(c=>c.$disconnect()));await ctl.end();await watch.end();}
 };

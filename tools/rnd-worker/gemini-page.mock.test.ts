@@ -7,8 +7,8 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { transformSync } from "esbuild";
 import { chromium, type Browser, type Download, type Page } from "playwright";
-import { captureGeneratedImage, freshChat, GeminiCaptureError, GeminiConversationError, GeminiModelSelectionError, GeminiProfileExhaustedError, selectGemini4Neon,
-  submitPrompt, verifyGemini4Neon, waitForGeneratedImage } from "./gemini-page.js";
+import { beginReferenceAttachment, captureGeneratedImage, freshChat, GeminiCaptureError, GeminiConversationError, GeminiModelSelectionError, GeminiProfileExhaustedError, selectGemini4Neon,
+  submitPrompt, verifyGemini4Neon, verifyReferenceAttachment, waitForGeneratedImage } from "./gemini-page.js";
 
 type Model = "4 Neon" | "Flash";
 type Fixture = {
@@ -121,16 +121,16 @@ async function processWithMocks(page: Page, { revokeAfterUpload = false, duplica
       order.push("upload");
       if (revokeAfterUpload) await page.evaluate(() => { document.body.dataset.revoke = "true"; });
     },
-    prepareGeminiSubmission: hit("verify-empty-conversation"),
+    prepareGeminiSubmission: hit("verify-empty-conversation"), verifyReferenceAttachment: hit("attachment-verified"),
     verifyGemini4Neon: async (p: Page) => { order.push("verify-before-dispatch"); await verifyGemini4Neon(p); },
     markGenerationStarted: hit("quota-mark"), classifyProfileError: () => null,
     markProfileExhausted: async (profileId: string) => { order.push("profile-exhausted:" + profileId); },
     recordSubmission: (_job: unknown, phase: string) => { order.push(phase); },
-    submitPrompt: (_page: Page, value: string) => {
+    submitPrompt: async (_page: Page, value: string, _freshPath: string, _timeout: number, onReceipt: () => Promise<void>) => {
       assert.equal(value, prompt);
       order.push("submit");
       if (submissionFails) throw new GeminiConversationError("Gemini did not verify the submitted prompt and its new assistant turn. [PROMPT_MISMATCH]");
-      return { user: { dispose: async () => {} }, assistant: { dispose: async () => {} } };
+      await onReceipt(); return { user: { dispose: async () => {} }, assistant: { dispose: async () => {} } };
     },
     waitForGeneratedImage: () => {
       if (quotaExhausted) throw new GeminiProfileExhaustedError();
@@ -303,18 +303,106 @@ async function testConversation(page: Page) {
     assert.equal(freshPath, "/app");
     await assert.rejects(submitPrompt(page, prompt, freshPath, 350), /did not verify/);
   }
-  await mountConversation(page, "delayed-text");
+  // Strict pre-send controls: unknown or duplicate controls and changed prompt never send.
+  for (const scenario of ["missing-send", "duplicate-send", "disabled-send", "duplicate-editor", "changed-prompt"]) {
+    await mountConversation(page, "valid");
+    const fp = await freshChat(page, 800);
+    await page.evaluate(mode => {
+      document.body.dataset.sendCount = "0";
+      document.addEventListener("click", e => {
+        if ((e.target as HTMLElement)?.id === "send") document.body.dataset.sendCount = String(Number(document.body.dataset.sendCount) + 1);
+      }, true);
+      const send = document.querySelector<HTMLButtonElement>("#send")!;
+      const input = document.querySelector<HTMLTextAreaElement>("textarea")!;
+      if (mode === "missing-send") send.remove();
+      if (mode === "duplicate-send") send.after(send.cloneNode(true));
+      if (mode === "disabled-send") send.disabled = true;
+      if (mode === "duplicate-editor") input.after(input.cloneNode(true));
+      if (mode === "changed-prompt") input.addEventListener("input", () => { input.value = "Changed"; });
+    }, scenario);
+    let receipts = 0;
+    await assert.rejects(submitPrompt(page, prompt, fp, 350, async () => { receipts++; }), /did not verify/);
+    assert.equal(await page.locator("body").getAttribute("data-send-count"), "0", scenario);
+    assert.equal(receipts, 0, scenario);
+  }
+  // Real Quill paragraph markup and clipboard helper: do not mistake the helper for a composer.
+  await mountConversation(page,"valid");
+  await freshChat(page,800);
+  await page.evaluate(()=>{
+    const textarea=document.querySelector("textarea")!;
+    const q=document.createElement("div");q.className="ql-editor";q.contentEditable="true";q.setAttribute("role","textbox");q.setAttribute("aria-label","Enter a prompt for Gemini");q.innerHTML="<p><br></p>";textarea.replaceWith(q);
+    const clipboard=document.createElement("div");clipboard.className="ql-clipboard";clipboard.contentEditable="true";clipboard.style.minHeight="20px";q.after(clipboard);
+    q.addEventListener("input",()=>{
+      // Mirror the exact paragraph representation observed in the real Quill diagnostic.
+      // The synthetic fixture accepts only the expected inserted characters.
+      if((q.textContent||"").replace(/\s+/g,"")==="OneTwoThree"){
+        q.innerHTML="<p>One</p><p>Two</p><p><br></p><p>Three</p>";
+      }
+    });
+    document.querySelector<HTMLButtonElement>("#send")!.onclick=()=>{document.body.dataset.verifiedSend="true";};
+  });
+  await assert.rejects(submitPrompt(page,"One\nTwo\n\nThree","/app",350),/USER_TURN_UNVERIFIED/);
+  assert.equal(await page.locator("body").getAttribute("data-verified-send"),"true");
+  const fixturePath=path.join(mkdtempSync(path.join(tmpdir(),"dmh-attach-")),"fixture-source.png");
+  const fixtureImage=await page.evaluate(()=>{
+    const canvas=document.createElement("canvas");canvas.width=64;canvas.height=64;
+    const g=canvas.getContext("2d")!;g.fillStyle="navy";g.fillRect(0,0,64,64);
+    return canvas.toDataURL("image/png").split(",")[1];
+  });
+  await writeFile(fixturePath,Buffer.from(fixtureImage,"base64"));
+  for (const scenario of ["missing", "wrong-file", "duplicate", "busy", "lost-on-fill", "valid"]) {
+    await mountConversation(page,"valid");
+    const fp=await freshChat(page,800);
+    await beginReferenceAttachment(page,fixturePath);
+    await page.evaluate(mode=>{
+      document.body.dataset.sendCount="0";
+      document.addEventListener("click",e=>{if((e.target as HTMLElement)?.id==="send")document.body.dataset.sendCount=String(Number(document.body.dataset.sendCount)+1);},true);
+      const input=document.createElement("input");input.type="file";input.id="fixture-attach";document.body.append(input);
+      input.addEventListener("change",()=>{
+        if(mode==="missing")return;
+        const chip=document.createElement("span");chip.className="mdc-evolution-chip__text-label";
+        const btn=document.createElement("button");btn.setAttribute("aria-label","Remove attachment");btn.textContent="Remove";chip.append(btn);
+        const img=new Image();img.src=URL.createObjectURL(input.files![0]);chip.append(img);document.body.append(chip);
+        if(mode==="busy")chip.setAttribute("aria-busy","true");
+        if(mode==="duplicate")document.body.append(chip.cloneNode(true));
+        if(mode==="lost-on-fill")document.querySelector("textarea")?.addEventListener("input",()=>chip.remove());
+      });
+    },scenario);
+    if(scenario==="wrong-file")await page.locator("#fixture-attach").setInputFiles({name:"wrong.png",mimeType:"image/png",buffer:Buffer.from("not an image")});
+    else await page.locator("#fixture-attach").setInputFiles(fixturePath);
+    if(scenario!=="missing"&&scenario!=="wrong-file")await page.locator(".mdc-evolution-chip__text-label img").first().evaluate(async e=>{await (e as HTMLImageElement).decode();});
+    let receipts=0;
+    if(scenario==="valid"){
+      await verifyReferenceAttachment(page,fixturePath);
+      const turn=await submitPrompt(page,prompt,fp,800,async()=>{receipts++;},fixturePath);
+      await Promise.all([turn.user.dispose(),turn.assistant.dispose()]);
+      assert.equal(receipts,1);
+      assert.equal(await page.locator("body").getAttribute("data-send-count"),"1");
+    }else{
+      await assert.rejects(submitPrompt(page,prompt,fp,350,async()=>{receipts++;},fixturePath),/ATTACHMENT_UNVERIFIED/);
+      assert.equal(receipts,0);
+      assert.equal(await page.locator("body").getAttribute("data-send-count"),"0");
+    }
+  }  await mountConversation(page, "delayed-text");
   const delayedPath = await freshChat(page, 800);
-  const delayed = await submitPrompt(page, "Exact fixture prompt", delayedPath, 1_500);
+  let receiptCount = 0;
+  const delayed = await submitPrompt(page, "Exact fixture prompt", delayedPath, 1_500, async () => {
+    receiptCount++;
+    assert.equal(await page.locator("user-query").count(), 1);
+    assert.equal(await page.locator('model-response[aria-busy="true"]').count(), 1, "receipt precedes assistant completion");
+  });
+  assert.equal(receiptCount, 1);
   assert.equal(await delayed.assistant.$eval("message-content", el => el.textContent), "Exact fixture answer",
     "a response is returned only after the delayed text stream completes");
   assert.equal(await page.locator("user-query").count(), 1, "the prompt is dispatched exactly once");
   await Promise.all([delayed.user.dispose(), delayed.assistant.dispose()]);
   await mountConversation(page, "still-processing");
   const processingPath = await freshChat(page, 800);
-  await assert.rejects(submitPrompt(page, "Exact fixture prompt", processingPath, 350), /ASSISTANT_RESPONSE_INCOMPLETE/,
+  let timeoutReceipts = 0;
+  await assert.rejects(submitPrompt(page, "Exact fixture prompt", processingPath, 350, async () => { timeoutReceipts++; }), /ASSISTANT_RESPONSE_INCOMPLETE/,
     "timeout during active streaming must stay uncertain rather than accept an unfinished turn");
   assert.equal(await page.locator("user-query").count(), 1, "active-stream timeout never dispatches a duplicate prompt");
+  assert.equal(timeoutReceipts, 1, "receipt survives assistant timeout");
   for (const fixture of ["stale-image", "valid", "responsive-srcset", "responsive-picture"] as const) {
     await mountConversation(page, fixture);
     const freshPath = await freshChat(page, 800);
@@ -533,14 +621,14 @@ async function main() {
     await mount(page);
     assert.deepEqual(await processWithMocks(page), { outcome: "CONTINUE", order: [
       "download", "open", "ready", "fresh-chat", "select", "image-mode", "upload",
-      "verify-before-dispatch", "verify-empty-conversation", "quota-mark", "begin", "submit", "submitted", "capture", "artifact", "report",
+      "verify-before-dispatch", "attachment-verified", "verify-empty-conversation", "quota-mark", "begin", "submit", "submitted", "capture", "artifact", "report",
     ] });
 
     await mount(page);
     const quotaBlocked = await processWithMocks(page, { quotaExhausted: true });
     assert.deepEqual(quotaBlocked, { outcome: "ROTATE", order: [
       "download", "open", "ready", "fresh-chat", "select", "image-mode", "upload",
-      "verify-before-dispatch", "verify-empty-conversation", "quota-mark", "begin", "submit", "submitted",
+      "verify-before-dispatch", "attachment-verified", "verify-empty-conversation", "quota-mark", "begin", "submit", "submitted",
       "profile-exhausted:mock-profile", "quota_blocked",
     ] });
     assert.equal(quotaBlocked.order.includes("artifact"), false);
@@ -562,7 +650,7 @@ async function main() {
     ] });
     await mount(page);
     assert.deepEqual(await processWithMocks(page, { duplicate: true }), { outcome: "RECONCILE", order: [
-      "download", "open", "ready", "fresh-chat", "select", "image-mode", "upload", "verify-before-dispatch",
+      "download", "open", "ready", "fresh-chat", "select", "image-mode", "upload", "verify-before-dispatch", "attachment-verified",
       "verify-empty-conversation", "quota-mark", "begin", "submit", "submitted", "capture",
     ] });
     await mount(page);
@@ -571,12 +659,12 @@ async function main() {
     ] });
     await mount(page);
     assert.deepEqual(await processWithMocks(page, { submissionFails: true }), { outcome: "RECONCILE", order: [
-      "download", "open", "ready", "fresh-chat", "select", "image-mode", "upload", "verify-before-dispatch",
+      "download", "open", "ready", "fresh-chat", "select", "image-mode", "upload", "verify-before-dispatch", "attachment-verified",
       "verify-empty-conversation", "quota-mark", "begin", "submit",
     ] });
     await mount(page);
     assert.deepEqual(await processWithMocks(page, { captureFails: true }), { outcome: "RECONCILE", order: [
-      "download", "open", "ready", "fresh-chat", "select", "image-mode", "upload", "verify-before-dispatch",
+      "download", "open", "ready", "fresh-chat", "select", "image-mode", "upload", "verify-before-dispatch", "attachment-verified",
       "verify-empty-conversation", "quota-mark", "begin", "submit", "submitted", "capture",
     ] });
     const assistantDiagnostics = new Map<string, Record<string, unknown>>();

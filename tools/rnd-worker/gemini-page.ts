@@ -111,7 +111,7 @@ async function assertEmptyConversation(page: Page) {
   if (!pathname || CONVERSATION_PATH.exec(pathname)?.[1] || await page.locator(USER_TURN + ", " + ASSISTANT_TURN).count()) {
     throw new GeminiConversationError("Gemini fresh conversation boundary is not verified.");
   }
-  await composer(page).catch(() => { throw new GeminiConversationError("Gemini fresh composer is unavailable."); });
+  await submissionComposer(page);
   return pathname;
 }
 
@@ -312,6 +312,7 @@ async function clickAddFiles(page: Page) {
 }
 
 export async function uploadReference(page: Page, imagePath: string) {
+  await beginReferenceAttachment(page,imagePath);
   const tryFileInputs = async () => {
     const inputs = page.locator('input[type="file"]');
     const count = await inputs.count();
@@ -416,6 +417,109 @@ async function composer(page: Page): Promise<Locator> {
   ]);
 }
 
+/** Strict submission control selection. Unknown or ambiguous UI is a stop, never a fallback. */
+async function submissionComposer(page: Page): Promise<Locator> {
+  const visible = page.locator('textarea, [contenteditable="true"]:not(.ql-clipboard:not([role]):not([aria-label]))').filter({ visible: true });
+  const label = /^(Ask Gemini|Enter a prompt(?: for Gemini)?|Enter your prompt|Message Gemini)$/i;
+  const recognized = page.getByRole("textbox", { name: label }).or(page.getByPlaceholder(label));
+  const box = visible.and(recognized);
+  const count = await visible.count(), matches = await box.count();
+  if (count !== 1 || matches !== 1 || !await box.isEditable()) {
+    throw new GeminiConversationError("COMPOSER_UNVERIFIED: visible=" + count + ", recognized=" + matches);
+  }
+  return box;
+}
+async function editorValue(box: Locator) {
+  return box.evaluate(el => {
+    if (el instanceof HTMLTextAreaElement) return el.value;
+    // Gemini Quill represents every line as a paragraph; innerText doubles paragraph breaks.
+    if (el.classList.contains("ql-editor")) {
+      const children = [...el.childNodes];
+      if (!children.every(n => n instanceof HTMLParagraphElement)) throw new Error("QUILL_MARKUP_UNVERIFIED");
+      return children.map(n => {
+        const p = n as HTMLParagraphElement;
+        if (p.childNodes.length === 1 && p.firstChild instanceof HTMLBRElement) return "";
+        if (p.querySelector("br, img, video, iframe, [contenteditable], input")) throw new Error("QUILL_MARKUP_UNVERIFIED");
+        return p.textContent ?? "";
+      }).join("\n");
+    }
+    return (el as HTMLElement).innerText;
+  });
+}
+const canonicalEditorValue = (value: string) => value.replace(/\r\n/g, "\n");
+
+type AttachmentSelection = {digest:string;width:number;height:number};
+type AttachmentProbe = {events:Promise<AttachmentSelection|null>[];controller:AbortController};
+type AttachmentWindow = Window & {__dmhReferenceProbe?:AttachmentProbe};
+type AttachmentProof = {file:string;digest:string;preview?:ElementHandle<SVGElement|HTMLElement>;src?:string;width?:number;height?:number};
+const attachmentProofs = new WeakMap<Page,AttachmentProof>();
+
+/** Observe only the browser's local File selection. No provider requests or attachment contents are logged. */
+export async function beginReferenceAttachment(page: Page, referencePath: string) {
+  if (await page.getByRole("button",{name:"Remove attachment",exact:true}).filter({visible:true}).count()) {
+    throw new GeminiConversationError("ATTACHMENT_ALREADY_PRESENT");
+  }
+  const prior=attachmentProofs.get(page);
+  if(prior?.preview) await prior.preview.dispose();
+  const file=path.resolve(referencePath),digest=createHash("sha256").update(await readFile(file)).digest("hex");
+  await page.evaluate(()=>{
+    const w=window as AttachmentWindow;
+    w.__dmhReferenceProbe?.controller.abort();
+    const probe:AttachmentProbe={events:[],controller:new AbortController()};
+    w.__dmhReferenceProbe=probe;
+    document.addEventListener("change",event=>{
+      const input=event.target;
+      if(!(input instanceof HTMLInputElement)||input.type!=="file")return;
+      const selected=input.files;
+      if(!selected||selected.length!==1){probe.events.push(Promise.resolve(null));return;}
+      const f=selected[0];
+      probe.events.push(Promise.all([f.arrayBuffer().then(b=>crypto.subtle.digest("SHA-256",b)),createImageBitmap(f)]).then(([h,bitmap])=>{
+        const width=bitmap.width,height=bitmap.height;bitmap.close();
+        return {digest:Array.from(new Uint8Array(h),x=>x.toString(16).padStart(2,"0")).join(""),width,height};
+      }).catch(()=>null));
+    },{capture:true,signal:probe.controller.signal});
+  });
+  attachmentProofs.set(page,{file,digest});
+}
+
+/** Bind one new loaded preview to the one exact local File-selection event.
+ * A revoked blob is never fetched; its pixels are not downloaded or exported.
+ */
+export async function verifyReferenceAttachment(page: Page, referencePath: string) {
+  const proof=attachmentProofs.get(page);
+  if(!proof||proof.file!==path.resolve(referencePath))throw new GeminiConversationError("ATTACHMENT_UNVERIFIED");
+  const controls=page.getByRole("button",{name:"Remove attachment",exact:true}).filter({visible:true});
+  if(await controls.count()!==1||!await controls.isEnabled()||await controls.evaluate(el=>!!el.closest('[aria-busy="true"]'))||
+      await page.getByRole("progressbar").filter({visible:true}).count())throw new GeminiConversationError("ATTACHMENT_UNVERIFIED");
+  const preview=controls.locator("xpath=ancestor::span[contains(concat(' ',normalize-space(@class),' '),' mdc-evolution-chip__text-label ')][1]").locator("img").filter({visible:true});
+  if(await preview.count()!==1)throw new GeminiConversationError("ATTACHMENT_UNVERIFIED");
+  const info=await preview.evaluate(el=>{
+    const image=el as HTMLImageElement;
+    return {src:image.currentSrc,ready:image.complete,width:image.naturalWidth,height:image.naturalHeight};
+  });
+  if(!info.ready||!info.width||!info.height||!info.src.startsWith("blob:https://gemini.google.com/"))throw new GeminiConversationError("ATTACHMENT_UNVERIFIED");
+  if(!proof.preview){
+    const evidence=await page.evaluate(async()=>{
+      const w=window as AttachmentWindow, probe=w.__dmhReferenceProbe;
+      if(!probe)return [];
+      probe.controller.abort();delete w.__dmhReferenceProbe;
+      return Promise.all(probe.events);
+    });
+    if(evidence.length!==1||!evidence[0]||evidence[0].digest!==proof.digest||
+        evidence[0].width!==info.width||evidence[0].height!==info.height){
+      console.error("Gemini attachment proof rejected",{selectionEvents:evidence.length,decoded:!!evidence[0],
+        digestMatches:evidence[0]?.digest===proof.digest,dimensionsMatch:evidence[0]?.width===info.width&&evidence[0]?.height===info.height});
+      throw new GeminiConversationError("ATTACHMENT_UNVERIFIED");
+    }
+    const handle=await preview.elementHandle({timeout:1000});
+    if(!handle)throw new GeminiConversationError("ATTACHMENT_UNVERIFIED");
+    proof.preview=handle;proof.src=info.src;proof.width=info.width;proof.height=info.height;
+  } else if(!await preview.evaluate((el,expected)=>el===expected,proof.preview)||
+      info.src!==proof.src||info.width!==proof.width||info.height!==proof.height){
+    throw new GeminiConversationError("ATTACHMENT_UNVERIFIED");
+  }
+  console.log("Gemini submission checkpoint",{stage:"ATTACHMENT_VERIFIED",attachmentCount:1});
+}
 type TurnNode = ElementHandle<SVGElement | HTMLElement>;
 type VerifiedGeminiTurn = { path: string; user: TurnNode; assistant: TurnNode };
 type GeminiImage = { src: string; width: number; height: number };
@@ -426,12 +530,14 @@ async function inspectTurn(page: Page, turn?: Pick<VerifiedGeminiTurn, "user" | 
     const responses = document.querySelectorAll(assistantSelector);
     const user = users[0], assistant = responses[0];
     const group = user?.closest(groupSelector);
-    if (users.length !== 1 || responses.length !== 1 || !group || assistant.closest(groupSelector) !== group ||
-        !(user.compareDocumentPosition(assistant) & Node.DOCUMENT_POSITION_FOLLOWING) ||
-        (expectedUser && user !== expectedUser) || (expectedAssistant && assistant !== expectedAssistant)) return null;
+    if (users.length !== 1 || !group || (expectedUser && user !== expectedUser)) return null;
+    const associated = responses.length === 1 && !!assistant && assistant.closest(groupSelector) === group &&
+        !!(user.compareDocumentPosition(assistant) & Node.DOCUMENT_POSITION_FOLLOWING) &&
+        !!assistant.getClientRects().length;
+    if (expectedAssistant && (!associated || assistant !== expectedAssistant)) return null;
 
     const query = user.querySelector<HTMLElement>(".query-text, [data-test-id='user-query-text']");
-    if (!query || !query.getClientRects().length || !assistant.getClientRects().length) return null;
+    if (!query || !query.getClientRects().length) return null;
     // Gemini adds a screen-reader summary and renders prompt lines separately.
     // Read a detached copy so offscreen content-visibility cannot erase the text.
     const promptContent = query.cloneNode(true) as HTMLElement;
@@ -448,6 +554,9 @@ async function inspectTurn(page: Page, turn?: Pick<VerifiedGeminiTurn, "user" | 
         ordinal++;
       }
     }
+    // A rendered user turn is independent evidence; do not require an assistant node to record it.
+    if (!associated) return { pathname: location.pathname, prompt: promptContent.textContent ?? "",
+      responseText: "", associated: false, started: false, complete: false, image: null };
     const images = Array.from(assistant.querySelectorAll<HTMLImageElement>(imageSelector));
     const image = images.length === 1 ? images[0] : null;
     const src = image?.currentSrc;
@@ -458,7 +567,7 @@ async function inspectTurn(page: Page, turn?: Pick<VerifiedGeminiTurn, "user" | 
     return {
       pathname: location.pathname,
       prompt: promptContent.textContent ?? "",
-      responseText: responseText ?? "",
+      responseText: responseText ?? "", associated: true,
       started,
       complete: !busy && Boolean(hasText || image),
       image: image && src &&
@@ -475,31 +584,61 @@ export async function prepareGeminiSubmission(page: Page, freshPath: string) {
   if (await assertEmptyConversation(page) !== freshPath) {
     throw new GeminiConversationError("Gemini conversation changed before prompt submission.");
   }
+  if ((await editorValue(await submissionComposer(page))).trim()) {
+    throw new GeminiConversationError("COMPOSER_NOT_EMPTY");
+  }
 }
 
 // Gemini can spend more than a minute preparing an image before it mounts the
 // model-response node. Keep the same submitted turn alive while it streams; a
 // timeout remains uncertain and must never trigger another dispatch.
-export async function submitPrompt(page: Page, prompt: string, freshPath: string, timeout = 300_000): Promise<VerifiedGeminiTurn> {
+export async function submitPrompt(page: Page, prompt: string, freshPath: string, timeout = 300_000,
+  onReceipt?: () => Promise<void>, referencePath?: string): Promise<VerifiedGeminiTurn> {
   let verification = "DISPATCH_UNCONFIRMED";
   let responseWaitStartedAt = 0;
+  let receiptPath: string | null = null;
   try {
     await prepareGeminiSubmission(page, freshPath);
-    const box = await composer(page);
+    verification = "COMPOSER_UNVERIFIED";
+    const box = await submissionComposer(page);
     await box.fill(prompt);
-    const button = await firstVisible([
-      page.getByRole("button", { name: /^(send|send message|submit)$/i }),
-    ]).catch(() => null);
-    if (button) await button.click({ timeout: 10_000 });
-    else await box.press("Enter");
+    verification = "PROMPT_INSERTION_MISMATCH";
+    if (canonicalEditorValue(await editorValue(box)) !== canonicalEditorValue(prompt) ||
+        await submissionComposer(page).then(async current => canonicalEditorValue(await editorValue(current))) !== canonicalEditorValue(prompt)) {
+      throw new GeminiConversationError(verification);
+    }
+    console.log("Gemini submission checkpoint", { stage: "PROMPT_VERIFIED", promptLength: prompt.length });
+    if (referencePath) await verifyReferenceAttachment(page, referencePath);
+    verification = "SEND_CONTROL_UNVERIFIED";
+    const button = page.getByRole("button", { name: /^(send|send message|submit)$/i }).filter({ visible: true });
+    if (await button.count() !== 1 || !await button.isEnabled()) throw new GeminiConversationError(verification);
+    // No force click, Enter fallback, or retry. Once this action is attempted the outcome is uncertain.
+    await button.click({ trial: true, timeout: 10_000 });
+    if (canonicalEditorValue(await editorValue(await submissionComposer(page))) !== canonicalEditorValue(prompt) ||
+        geminiPath(page.url()) !== freshPath || await page.locator(USER_TURN + ", " + ASSISTANT_TURN).count() ||
+        await button.count() !== 1 || !await button.isEnabled()) throw new GeminiConversationError("SEND_PRECONDITION_CHANGED");
+    if (referencePath) await verifyReferenceAttachment(page, referencePath);
+    verification = "SEND_ACTION_UNCERTAIN";
+    await button.click({ timeout: 10_000 });
     responseWaitStartedAt = Date.now();
-    verification = "TURN_ASSOCIATION_UNVERIFIED";
+    console.log("Gemini submission checkpoint", { stage: "SEND_ACTION_RETURNED" });
+    verification = "USER_TURN_UNVERIFIED";
 
     const deadline = Date.now() + timeout;
     do {
       const current = await inspectTurn(page);
       if (current) {
-        verification = renderedPrompt(current.prompt) !== renderedPrompt(prompt) ? "PROMPT_MISMATCH" :
+        const exact = renderedPrompt(current.prompt) === renderedPrompt(prompt);
+        const newConversation = geminiPath(page.url()) === current.pathname && !!CONVERSATION_PATH.exec(current.pathname)?.[1];
+        if (receiptPath && (!exact || !newConversation || current.pathname !== receiptPath)) throw new GeminiConversationError("RECEIPT_ASSOCIATION_LOST");
+        if (!receiptPath && exact && newConversation) {
+          verification = "SUBMISSION_RECEIPT_REPORT_FAILED";
+          await onReceipt?.();
+          receiptPath = current.pathname;
+          console.log("Gemini submission checkpoint", { stage: "USER_TURN_VERIFIED", userTurnCount: 1 });
+        }
+        verification = !exact ? "PROMPT_MISMATCH" : !newConversation ? "CONVERSATION_UNVERIFIED" :
+          !current.associated ? "TURN_ASSOCIATION_UNVERIFIED" :
           !current.started ? "ASSISTANT_NOT_STARTED" : !current.complete ? "ASSISTANT_RESPONSE_INCOMPLETE" : "CONVERSATION_UNVERIFIED";
       }
       if (current && geminiPath(page.url()) === current.pathname && CONVERSATION_PATH.exec(current.pathname)?.[1] &&
@@ -524,10 +663,12 @@ export async function submitPrompt(page: Page, prompt: string, freshPath: string
     } while (Date.now() < deadline);
   } catch (error) {
     if (error instanceof GeminiProfileExhaustedError) throw error;
-    verification = page.isClosed() ? "BROWSER_CLOSED" : "DOM_INSPECTION_FAILED";
+    // Preserve only fixed local error codes; never log provider text or prompt contents.
+    if (page.isClosed()) verification = "BROWSER_CLOSED";
+    else if (error instanceof GeminiConversationError && /^[A-Z_]+$/.test(error.message)) verification = error.message;
   }
   if (responseWaitStartedAt) console.error("Gemini assistant response verification timed out", {
-    verification, responseWaitMs: Date.now() - responseWaitStartedAt,
+    verification, receiptVerified: receiptPath !== null, responseWaitMs: Date.now() - responseWaitStartedAt,
   });
   throw new GeminiConversationError(`Gemini did not verify the submitted prompt and its new assistant turn. [${verification}]`);
 }

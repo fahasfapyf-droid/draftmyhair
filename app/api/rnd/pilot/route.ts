@@ -1,4 +1,5 @@
 import { incidentAttemptId, issueRecovery } from "@/lib/rnd/pilot-recovery.local";
+import { closeUncertainSuccessor, closedUncertainDisposition, uncertainAttemptId, uncertaintyCloseLocked } from "@/lib/rnd/pilot-uncertain-close.local";
 import { recoveryJobId, scopedPilotJobId } from "@/lib/rnd/pilot-contract.local";
 import { auth } from "@/auth";
 import { prisma } from "@/lib/prisma";
@@ -38,6 +39,12 @@ export async function GET(request?:Request) {
     return reply({source,lock,generationLocked:true},source==="PASS"&&lock==="PASS"?200:409);
   }
   const mode=request ? new URL(request.url).searchParams.get("review") : null;
+  if(mode==="incident"){
+    if(!uncertaintyCloseLocked())return reply({code:"RND_RECOVERY_LOCK_REQUIRED"},409);
+    const j=await prisma.rnDJob.findUnique({where:{id:recoveryJobId},include:{attempts:true,target:{select:{id:true,status:true,currentJobId:true}}}});
+    const disposition=j&&j.target.status==="FAILED"&&j.target.currentJobId===recoveryJobId ? closedUncertainDisposition(j) : null;
+    return disposition?reply(disposition):reply({code:"RND_UNCERTAIN_CLOSE_NOT_READY"},409);
+  }
   if(mode!==null){
     if(process.env.RND_PILOT_GENERATION_ENABLED!=="0" || process.env.RND_PILOT_STAGE_ENABLED!=="0" || process.env.RND_PILOT_WORKER_ENABLED!=="0")return reply({code:"RND_PILOT_REVIEW_LOCKED"},409);
     const reviewed=await prisma.rnDJob.findUnique({where:{id:scopedPilotJobId()},include:{attempts:{where:{attemptNumber:1},include:{artifact:true}},target:{select:{targetKey:true,sourceAssetId:true}}}});
@@ -66,6 +73,11 @@ export async function POST(request:Request) {
     if (["RND_PILOT_STAGE_ENABLED","RND_PILOT_SOURCE_CONFIRMED","RND_PILOT_GENERATION_ENABLED","RND_PILOT_WORKER_ENABLED"].some(k=>process.env[k]!=="0")) return reply({code:"RND_RECOVERY_LOCK_REQUIRED"},409);
     if (request.headers.get("origin")!==new URL(request.url).origin) return reply({code:"RND_PILOT_ORIGIN"},403);
     const b=await request.json().catch(()=>null);
+    if(b?.purpose==="CLOSE_UNCERTAIN_RECOVERY"){
+      if(b.incident!==incidentAttemptId||b.attempt!==uncertainAttemptId||Object.keys(b).length!==3)return reply({code:"RND_UNCERTAIN_CLOSE_REQUEST"},400);
+      try{return reply(await prisma.$transaction(tx=>closeUncertainSuccessor(tx,gate.adminId),{timeout:10000}));}
+      catch{return reply({code:"RND_UNCERTAIN_CLOSE_REFUSED"},409);}
+    }
     if (b?.purpose!=="AUTHORIZE_SINGLE_PRE_SUBMISSION_RECOVERY" || b.incident!==incidentAttemptId || typeof b.digest!=="string" || Object.keys(b).length!==3) return reply({code:"RND_RECOVERY_REQUEST"},400);
     try { return reply(await prisma.$transaction(tx=>issueRecovery(tx,gate.adminId,b.digest)),201); }
     catch { return reply({code:"RND_RECOVERY_REFUSED"},409); }

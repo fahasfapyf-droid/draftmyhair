@@ -4,7 +4,7 @@ import { extractTargetedRefinement, optimizePromptRefinement, type PromptOptimiz
 import { ensureLocalGemmaRuntime, ensureLocalHindsightRuntime, ensureLocalQwenRuntime, ensurePilotQwenRuntime, stopPilotVisionRuntimes } from "./local-model-runtime.js";
 import { withLocalHindsightRuntime } from "./model-runtime-coordinator.js";
 import { LocalRndQaError, runLocalRndFinalVerification, runLocalRndQa } from "./local-qa.js";
-import { assertReady, captureGeneratedImage, freshChat, GeminiConversationError, GeminiModelSelectionError, GeminiProfileExhaustedError, monitorGeminiPage, openImageGenerationMode, openGemini, prepareGeminiSubmission, selectGemini4Neon, submitPrompt, uploadReference, verifyGemini4Neon, waitForGeneratedImage } from "./gemini-page.js";
+import { assertReady, captureGeneratedImage, freshChat, GeminiConversationError, GeminiModelSelectionError, GeminiProfileExhaustedError, monitorGeminiPage, openImageGenerationMode, openGemini, prepareGeminiSubmission, selectGemini4Neon, submitPrompt, uploadReference, verifyGemini4Neon, verifyReferenceAttachment, waitForGeneratedImage } from "./gemini-page.js";
 import { createHash, randomUUID } from "node:crypto";
 import {
   initializeLocalHindsight,
@@ -522,17 +522,18 @@ async function processJob(page: Page, job: ClaimedJob, profile: GeminiProfile): 
     if (!job.currentPrompt) throw new Error("Claimed job has no current prompt.");
     // Entering image mode or attaching a reference can replace the composer.
     await verifyGemini4Neon(page);
+    await verifyReferenceAttachment(page, sourcePath);
     await prepareGeminiSubmission(page, freshPath);
 
     console.log(`Job ${job.id}: submitting attempt ${attemptNumber} using Gemini profile ${profile.id}.`);
     await markGenerationStarted(profile.id);
     submissionMayHaveStarted = true;
     await recordSubmission(job, "begin");
-    const turn = await submitPrompt(page, job.currentPrompt, freshPath);
+    const turn = await submitPrompt(page, job.currentPrompt, freshPath, 300_000, () => recordSubmission(job, "submitted"), sourcePath);
     const outputBasePath = path.join(OUTPUT_DIR, `${job.id}-attempt-${attemptNumber}`);
     let captured: Awaited<ReturnType<typeof captureGeneratedImage>>;
     try {
-      await recordSubmission(job, "submitted");
+      // The verified user-turn receipt was already recorded; never repeat the submission marker.
       const image = await waitForGeneratedImage(page, turn);
       captured = await captureGeneratedImage(page, outputBasePath, turn, image);
     } finally {
