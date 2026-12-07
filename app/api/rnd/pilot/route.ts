@@ -1,9 +1,11 @@
+import { incidentAttemptId, issueRecovery } from "@/lib/rnd/pilot-recovery.local";
+import { recoveryJobId, scopedPilotJobId } from "@/lib/rnd/pilot-contract.local";
 import { auth } from "@/auth";
 import { prisma } from "@/lib/prisma";
-import { pilotScopeExact, pilotJobId, pilotSourceChecksum, pilotSourceSize } from "@/lib/rnd/pilot-contract.local";
+import { pilotScopeExact, pilotSourceChecksum, pilotSourceSize } from "@/lib/rnd/pilot-contract.local";
 import { pilotIdentity } from "@/lib/rnd/pilot-route-gate.local";
 import { stagePilot, catalogReconciliation, acquirePilotStageLock } from "@/lib/rnd/isolated-pilot.local";
-import { pilotSourceKey, readPilotPrivateAsset } from "@/lib/rnd/pilot-storage.local";
+import { pilotSourceKey, readPilotPrivateAsset, recoveryArtifactPrefixesEmpty } from "@/lib/rnd/pilot-storage.local";
 import snapshot from "@/lib/rnd/data/pilot-catalog-snapshot.local.json";
 
 export const runtime="nodejs";
@@ -18,6 +20,16 @@ async function adminGate() {
 }
 export async function GET(request?:Request) {
   const gate=await adminGate();if(gate.denied)return gate.denied;
+  if (request && new URL(request.url).searchParams.get("diagnostic") === "recovery-storage") {
+    if (scopedPilotJobId() !== recoveryJobId ||
+        ["RND_PILOT_STAGE_ENABLED","RND_PILOT_SOURCE_CONFIRMED","RND_PILOT_GENERATION_ENABLED","RND_PILOT_WORKER_ENABLED"].some(key=>process.env[key]!=="0"))
+      return reply({code:"RND_RECOVERY_LOCK_REQUIRED"},409);
+    try {
+      return await recoveryArtifactPrefixesEmpty()
+        ? reply({listing:"PASS", empty:true})
+        : reply({code:"RND_RECOVERY_PRIOR_ARTIFACT"},409);
+    } catch { return reply({code:"RND_RECOVERY_STORAGE_UNVERIFIED"},503); }
+  }
   if(request && new URL(request.url).searchParams.get("diagnostic")==="1") {
     if(process.env.RND_PILOT_GENERATION_ENABLED!=="0" || process.env.RND_PILOT_WORKER_ENABLED==="1")return reply({code:"RND_PILOT_DIAGNOSTIC_LOCKED"},409);
     let source="PASS",lock="PASS";
@@ -28,10 +40,11 @@ export async function GET(request?:Request) {
   const mode=request ? new URL(request.url).searchParams.get("review") : null;
   if(mode!==null){
     if(process.env.RND_PILOT_GENERATION_ENABLED!=="0" || process.env.RND_PILOT_STAGE_ENABLED!=="0" || process.env.RND_PILOT_WORKER_ENABLED!=="0")return reply({code:"RND_PILOT_REVIEW_LOCKED"},409);
-    const reviewed=await prisma.rnDJob.findUnique({where:{id:pilotJobId},include:{attempts:{where:{attemptNumber:1},include:{artifact:true}},target:{select:{targetKey:true,sourceAssetId:true}}}});
+    const reviewed=await prisma.rnDJob.findUnique({where:{id:scopedPilotJobId()},include:{attempts:{where:{attemptNumber:1},include:{artifact:true}},target:{select:{targetKey:true,sourceAssetId:true}}}});
     if(!reviewed || reviewed.target.targetKey!=="italian-bob" || reviewed.target.sourceAssetId!=="cmxbzrt8e0000ml02qxnp1qa3" || !["HUMAN_APPROVAL","FAILED"].includes(reviewed.status) || reviewed.attemptCount!==1 || reviewed.attempts.length!==1)return reply({code:"RND_PILOT_REVIEW_NOT_READY"},409);
     const attempt=reviewed.attempts[0];
-    if(mode==="1")return reply({jobId:reviewed.id,status:reviewed.status,attemptId:attempt.id,attemptNumber:attempt.attemptNumber,verdict:attempt.verdict,overallScore:attempt.overallScore,qa:attempt.qaJson,artifactAvailable:!!attempt.artifact,hindsightRetention:"DEFERRED",publicationAllowed:false});
+    if(mode==="1")return reply({jobId:reviewed.id,
+      ...(reviewed.id===recoveryJobId ? {originalAttemptId:incidentAttemptId} : {}),status:reviewed.status,attemptId:attempt.id,attemptNumber:attempt.attemptNumber,verdict:attempt.verdict,overallScore:attempt.overallScore,qa:attempt.qaJson,artifactAvailable:!!attempt.artifact,hindsightRetention:"DEFERRED",publicationAllowed:false});
     if(mode!=="source"&&mode!=="artifact")return reply({code:"RND_PILOT_REVIEW_REQUEST"},400);
     try{
       const a=attempt.artifact;
@@ -42,13 +55,21 @@ export async function GET(request?:Request) {
   }
   const rows=await prisma.hairstyle.findMany();
   const plan=catalogReconciliation(rows);
-  const job=await prisma.rnDJob.findUnique({where:{id:pilotJobId},select:{id:true,status:true,attemptCount:true,maxGenerationAttempts:true}});
+  const job=await prisma.rnDJob.findUnique({where:{id:scopedPilotJobId()},select:{id:true,status:true,attemptCount:true,maxGenerationAttempts:true}});
   return reply({job, catalog:{total:plan.catalogTotal,existing:plan.present,missing:plan.missing.length,conflicts:plan.conflicts.length},
     stageEnabled:process.env.RND_PILOT_STAGE_ENABLED==="1"&&process.env.RND_PILOT_GENERATION_ENABLED==="0",
     generationEnabled:process.env.RND_PILOT_GENERATION_ENABLED==="1"});
 }
 export async function POST(request:Request) {
   const gate=await adminGate();if(gate.denied)return gate.denied;
+  if(scopedPilotJobId() === recoveryJobId) {
+    if (["RND_PILOT_STAGE_ENABLED","RND_PILOT_SOURCE_CONFIRMED","RND_PILOT_GENERATION_ENABLED","RND_PILOT_WORKER_ENABLED"].some(k=>process.env[k]!=="0")) return reply({code:"RND_RECOVERY_LOCK_REQUIRED"},409);
+    if (request.headers.get("origin")!==new URL(request.url).origin) return reply({code:"RND_PILOT_ORIGIN"},403);
+    const b=await request.json().catch(()=>null);
+    if (b?.purpose!=="AUTHORIZE_SINGLE_PRE_SUBMISSION_RECOVERY" || b.incident!==incidentAttemptId || typeof b.digest!=="string" || Object.keys(b).length!==3) return reply({code:"RND_RECOVERY_REQUEST"},400);
+    try { return reply(await prisma.$transaction(tx=>issueRecovery(tx,gate.adminId,b.digest)),201); }
+    catch { return reply({code:"RND_RECOVERY_REFUSED"},409); }
+  }
   if(process.env.RND_PILOT_STAGE_ENABLED!=="1"||process.env.RND_PILOT_GENERATION_ENABLED!=="0")return reply({code:"RND_PILOT_STAGE_LOCKED"},409);
   const origin=request.headers.get("origin");
   if(!origin||origin!==new URL(request.url).origin)return reply({code:"RND_PILOT_ORIGIN"},403);

@@ -1,3 +1,5 @@
+import { pilotJobId, recoveryJobId } from "@/lib/rnd/pilot-contract.local";
+import { readUnsubmittedIncident } from "@/lib/rnd/pilot-recovery.local";
 import { NextResponse } from "next/server";
 import { prisma } from "@/lib/prisma";
 import { requireRndWorker } from "@/lib/rnd/worker-auth";
@@ -29,6 +31,11 @@ export async function POST(request: Request) {
   if (!scope.ok) return NextResponse.json({ code: scope.code }, { status: scope.status });
 
   const committed = await prisma.$transaction(async (tx) => {
+    if (jobId === pilotJobId && phase === "begin") {
+      await tx.$queryRaw`SELECT id FROM "RnDJob" WHERE id = ${pilotJobId} FOR UPDATE`;
+      if (await tx.rnDJob.findUnique({where:{id:recoveryJobId},select:{id:true}})) return false;
+    }
+    if (jobId === recoveryJobId && phase === "begin" && !await readUnsubmittedIncident(tx)) return false;
     const job = await tx.rnDJob.findUnique({
       where: { id: jobId },
       select: { id: true, targetId: true, status: true, attemptCount: true, leaseOwner: true, startedAt: true },
@@ -117,7 +124,7 @@ export async function POST(request: Request) {
         verdict: "REFINE",
         artifactId: null,
         promptRevision: "reserved-v2",
-        ...(phase === "begin" ? { generationStartedAt: null } : { errorCode: "RND_SUBMISSION_UNCERTAIN" }),
+        ...(phase === "begin" ? { generationStartedAt: null, ...(jobId === recoveryJobId ? {errorCode:null,submittedAt:null,generationCompletedAt:null} : {}) } : { errorCode: "RND_SUBMISSION_UNCERTAIN" }),
       },
       data: phase === "begin"
         ? { generationStartedAt: now, errorCode: "RND_SUBMISSION_UNCERTAIN" }

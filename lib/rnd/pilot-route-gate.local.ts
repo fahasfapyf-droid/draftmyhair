@@ -1,3 +1,5 @@
+import { checkRecoveryClaim, validRecoveryToken } from "./pilot-recovery.local";
+import { recoveryJobId, scopedPilotJobId } from "./pilot-contract.local";
 import { prisma } from "@/lib/prisma";
 import { pilotScopeExact, pilotExecutionAllowed, pilotJobId, pilotTargetId, pilotCampaignId, pilotLocalStyleId, pilotSourceId } from "./pilot-contract.local";
 import { verifyPilotDatabase } from "./isolated-pilot.local";
@@ -19,6 +21,17 @@ export async function pilotWorkerGate(request: Request, preclaim = false) {
     return reply("RND_PILOT_WORKER_SCOPE",403);
   if (request.headers.get("x-rnd-pilot-policy") !== "independent-qa-review-v1") return reply("RND_PILOT_WORKER_POLICY",409);
   const denied = await pilotIdentity(); if (denied) return denied;
+  if (scopedPilotJobId() === recoveryJobId) {
+    const token = request.headers.get("x-rnd-recovery-token");
+    const successor = await prisma.rnDJob.findUnique({where:{id:recoveryJobId},select:{planningDiagnostics:true}});
+    if (!validRecoveryToken(successor?.planningDiagnostics ?? null,token)) return reply("RND_RECOVERY_UNAUTHORIZED",403);
+    if (preclaim) {
+      if (!await prisma.$transaction(tx=>checkRecoveryClaim(tx,token))) return reply("RND_PILOT_JOB_NOT_FRESH",409);
+      try { await readPilotPrivateAsset(pilotSourceKey,pilotSourceChecksum,pilotSourceSize); }
+      catch { return reply("RND_PILOT_SOURCE_READBACK_FAILED",503); }
+    }
+    return null;
+  }
   if (preclaim) {
     const job = await prisma.rnDJob.findUnique({where:{id:pilotJobId},include:{target:{include:{campaign:true}},attempts:{select:{id:true}}}});
     const built=buildRndPromptFromExport("italian-bob");

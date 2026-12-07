@@ -1,3 +1,4 @@
+import { pilotJobId, recoveryJobId } from "@/lib/rnd/pilot-contract.local";
 import { configuredGenerationBudget, generationBudget } from "@/lib/rnd/retry-policy";
 import { containsTransportJob, resolveRndWorkerJobScope, rndWorkerJobScopeWhere } from "@/lib/rnd/worker-job-scope";
 import { isTransportDeployment } from "@/lib/rnd/transport-contract";
@@ -32,7 +33,7 @@ export async function POST(request: Request) {
   const scope = resolveRndWorkerJobScope();
   if (process.env.VERCEL_ENV === "preview" && containsTransportJob(scope))
     return NextResponse.json({ code: "RND_TRANSPORT_CAPABILITY_REQUIRED" }, { status: 409 });
-  const jobIdFilter = rndWorkerJobScopeWhere(scope);
+  const jobIdFilter = scope.kind === "unrestricted" ? {id:{notIn:[pilotJobId,recoveryJobId]}} : rndWorkerJobScopeWhere(scope);
   if (!jobIdFilter) return NextResponse.json({ code: scope.kind === "invalid" ? scope.code : "RND_WORKER_JOB_SCOPE_INVALID" }, { status: 503 });
   const isolatedScope = scope.kind === "isolated";
 
@@ -42,6 +43,8 @@ export async function POST(request: Request) {
   const claimed = await prisma.$transaction(async (tx) => {
     await tx.$queryRaw`WITH lock AS (SELECT pg_advisory_xact_lock(hashtext('draftmyhair-rnd-generation'))) SELECT 1 AS locked FROM lock`;
 
+    if (scope.kind === "isolated" && scope.jobIds.includes(recoveryJobId) &&
+        !await (await import("@/lib/rnd/pilot-recovery.local")).checkRecoveryClaim(tx, request.headers.get("x-rnd-recovery-token"))) return null;
     // Stop stale runaway jobs before claiming more work. The durable budget applies
     // to actual generated attempts, not profile-quota rotations.
     const overLimitJobs = await tx.rnDJob.findMany({

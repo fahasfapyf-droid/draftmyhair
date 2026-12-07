@@ -1,3 +1,4 @@
+import { pilotJobId, recoveryJobId, scopedPilotJobId, isPilotBranch } from "./pilot-contract.local";
 import { isTransportDeployment, transportId } from "./transport-contract";
 
 export type RndWorkerJobScope =
@@ -17,7 +18,7 @@ const MAX_ISOLATED_JOB_IDS = 25;
 export function resolveRndWorkerJobScope(
   env: NodeJS.ProcessEnv = process.env,
 ): RndWorkerJobScope {
-  if (env.VERCEL_GIT_COMMIT_REF === "rnd/isolated-italian-bob-pilot" && (env.VERCEL_ENV !== "preview" || env.RND_WORKER_ISOLATED_JOB_ID !== "rnd-italian-bob-pilot-20261206-001" || (env.RND_WORKER_ISOLATED_JOB_IDS && env.RND_WORKER_ISOLATED_JOB_IDS !== "rnd-italian-bob-pilot-20261206-001") || env.RND_MAX_GENERATION_ATTEMPTS !== "1" || env.RND_PILOT_GENERATION_ENABLED !== "1" || env.RND_PILOT_STAGE_ENABLED !== "0" || env.RND_PILOT_SOURCE_CONFIRMED !== "1")) return {kind:"invalid",code:"RND_WORKER_JOB_SCOPE_INVALID"};
+  if (env.VERCEL_GIT_COMMIT_REF === "rnd/isolated-italian-bob-pilot" && (env.VERCEL_ENV !== "preview" || env.RND_WORKER_ISOLATED_JOB_ID !== scopedPilotJobId(env) || (env.RND_WORKER_ISOLATED_JOB_IDS && env.RND_WORKER_ISOLATED_JOB_IDS !== scopedPilotJobId(env)) || env.RND_MAX_GENERATION_ATTEMPTS !== "1" || env.RND_PILOT_GENERATION_ENABLED !== "1" || env.RND_PILOT_STAGE_ENABLED !== "0" || env.RND_PILOT_SOURCE_CONFIRMED !== "1")) return {kind:"invalid",code:"RND_WORKER_JOB_SCOPE_INVALID"};
   const rawList = typeof env.RND_WORKER_ISOLATED_JOB_IDS === "string"
     ? env.RND_WORKER_ISOLATED_JOB_IDS.trim()
     : "";
@@ -25,6 +26,8 @@ export function resolveRndWorkerJobScope(
     ? env.RND_WORKER_ISOLATED_JOB_ID.trim()
     : "";
 
+  if (!isPilotBranch(env) && [rawSingle,...rawList.split(",").map(id=>id.trim())].some(id => id === recoveryJobId || id === pilotJobId))
+    return {kind:"invalid",code:"RND_WORKER_JOB_SCOPE_INVALID"};
   if (!rawList && !rawSingle) {
     return env.VERCEL_ENV === "preview" || env.RND_WORKER_REQUIRE_ISOLATED_JOB_ID === "1"
       ? { kind: "invalid", code: "RND_WORKER_JOB_SCOPE_REQUIRED" }
@@ -49,6 +52,7 @@ export function checkRndWorkerJobScope(
   jobId: unknown,
   env: NodeJS.ProcessEnv = process.env,
 ): { ok: true } | { ok: false; status: 403 | 503; code: string } {
+  if ((jobId === recoveryJobId || jobId === pilotJobId) && !isPilotBranch(env)) return {ok:false,status:403,code:"RND_WORKER_JOB_SCOPE_MISMATCH"};
   if (isTransportDeployment(env)) return { ok: false, status: 403, code: "RND_TRANSPORT_DEPLOYMENT" };
   if (env.VERCEL_ENV === "preview" && jobId === transportId) return { ok: false, status: 403, code: "RND_TRANSPORT_JOB" };
   const scope = resolveRndWorkerJobScope(env);

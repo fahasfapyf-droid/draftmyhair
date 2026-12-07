@@ -1,3 +1,4 @@
+import { reserveRecoveryDispatch } from "./pilot-recovery-marker.js";
 import { chromium, type BrowserContext, type Page } from "playwright";
 import { extractTargetedRefinement, optimizePromptRefinement, type PromptOptimizationMetadata } from "./local-gemma-optimizer.js";
 import { ensureLocalGemmaRuntime, ensureLocalHindsightRuntime, ensureLocalQwenRuntime, ensurePilotQwenRuntime, stopPilotVisionRuntimes } from "./local-model-runtime.js";
@@ -44,7 +45,10 @@ const STATUS_HEARTBEAT_MS = 15_000;
 const RUN_ONCE = /^(1|true|yes)$/i.test(process.env.RND_WORKER_ONCE ?? "");
 const WORKER_VERSION = process.env.RND_WORKER_VERSION ?? "local-gemini-qwen-worker-v2";
 const PILOT_MODE = process.env.RND_PILOT_WORKER_ENABLED === "1";
-const PILOT_JOB_ID = "rnd-italian-bob-pilot-20261206-001";
+const recoveryToken = process.env.RND_PILOT_RECOVERY_TOKEN;
+delete process.env.RND_PILOT_RECOVERY_TOKEN;
+if (recoveryToken !== undefined && (!PILOT_MODE || !/^[a-f0-9]{64}$/.test(recoveryToken))) throw Error("RND_RECOVERY_TOKEN_INVALID");
+const PILOT_JOB_ID = "rnd-italian-bob-pilot-20261206-001" + (recoveryToken ? "-recovery-1" : "");
 if (PILOT_MODE && (!RUN_ONCE || process.env.RND_WORKER_MODE !== "generation" || process.env.RND_PILOT_APPROVED_ORIGIN !== API_BASE || !/^draftmyhair-[a-z0-9-]+-draftmyhair\.vercel\.app$/i.test(apiTarget.hostname))) throw Error("RND_PILOT_LOCAL_SCOPE_REJECTED");
 
 
@@ -122,6 +126,7 @@ async function api(pathname: string, init: RequestInit = {}) {
   const headers = new Headers(init.headers);
   headers.set("Authorization", `Bearer ${WORKER_TOKEN}`);
   headers.set("X-RND-Worker-Id", await workerId());
+  if (recoveryToken) headers.set("x-rnd-recovery-token",recoveryToken);
   if (PILOT_MODE) { headers.set("x-rnd-worker-protocol", RND_WORKER_PROTOCOL_VERSION); headers.set("x-rnd-pilot-policy","independent-qa-review-v1"); }
   return fetch(`${API_BASE}${pathname}`, { ...init, headers, ...(PILOT_MODE ? {redirect:"error" as const} : {}) });
 }
@@ -737,6 +742,7 @@ async function main() {
     throw new Error("Use the worker start entry point for transport mode.");
   // Pilot authorization must precede any browser or model runtime initialization.
   if (PILOT_MODE) await assertServer();
+  if (recoveryToken) await reserveRecoveryDispatch(process.env.LOCALAPPDATA, OUTPUT_DIR);
   let statusTimer: ReturnType<typeof setInterval> | null = null;
   let context: BrowserContext | null = null;
   let shutdownRequested = false;

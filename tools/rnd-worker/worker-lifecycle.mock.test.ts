@@ -49,6 +49,7 @@ function startMain(outcome: "CONTINUE" | "RECONCILE", pauseProcessing = false, d
   const state = { claims: 0, closes: 0, statuses: [] as string[], logs: [] as string[] };
   const context = { close: async () => { state.closes++; } };
   const deps = {
+    recoveryToken: undefined, PILOT_MODE: false,
     process: Object.assign(events, { env: {} }),
     initializeLocalHindsight: async () => ({ bankId: "fixture-bank" }),
     ensureLocalHindsightRuntime: async () => {},

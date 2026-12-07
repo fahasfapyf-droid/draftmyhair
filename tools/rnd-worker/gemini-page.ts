@@ -148,27 +148,47 @@ async function openGeminiModePicker(page: Page) {
   const picker = page.getByRole("button", { name: /^open mode picker\b/i }).or(
     page.locator('button[aria-label^="Open mode picker" i], [role="button"][aria-label^="Open mode picker" i]'),
   ).or(page.getByRole("button", { name: /^Neon$/i })).filter({ visible: true });
+  let stage = "trigger";
+  let menuCount = 0;
+  let optionCount = 0;
+  let ownerIdentity: Locator | undefined;
+  let exactOption: Locator | undefined;
   try {
-    await picker.click({ timeout: 10_000 });
-  } catch {
-    throw new GeminiModelSelectionError("Could not open the Gemini mode picker to verify 4 Neon.");
-  }
+    const expanded = await picker.getAttribute("aria-expanded", { timeout: 10_000 });
+    if (expanded === "false") await picker.click({ timeout: 10_000 });
+    else if (expanded !== "true") throw Error();
+    stage = "owner";
+    const id = await picker.getAttribute("aria-controls");
+    if (!id || /\s/.test(id)) throw Error();
+    const selector = await page.evaluate(value => "#" + CSS.escape(value), id);
+    const identity = page.locator(selector);
+    // A duplicate ID, even a hidden one, is not a unique aria-controls relation.
+    ownerIdentity = identity;
+    const menu = identity.and(page.getByRole("menu"));
+    await menu.waitFor({ state: "visible", timeout: 5_000 });
+    menuCount = await identity.count();
+    if (menuCount !== 1 || await picker.getAttribute("aria-expanded") !== "true") throw Error();
 
-  const options = page.locator('[role="menuitem"], [role="menuitemradio"], [role="option"]').filter({ visible: true });
-  const exactName = /\b4 Neon(?:\s+New)?$/;
-  const named = page.getByRole("menuitem", { name: exactName })
-    .or(page.getByRole("menuitemradio", { name: exactName }))
-    .or(page.getByRole("option", { name: exactName }));
-  // Gemini currently adds a description ("Deeper analysis") and a "New" label
-  // around the exact visible "4 Neon" model text.
-  const exactLabel = options.filter({ has: page.getByText("4 Neon", { exact: true }) });
-  const option = options.and(named.or(exactLabel));
-  try {
-    await option.waitFor({ state: "visible", timeout: 5_000 });
+    stage = "option";
+    // Exclude nested submenus (e.g. Thinking level) from model evidence.
+    const rows = '[role="menuitem"], [role="menuitemradio"], [role="option"]';
+    const options = menu.locator(rows).and(page.locator(selector + " :is(" + rows + "):not(" + selector + " [role=menu] *)")).filter({visible:true});
+    const exactName = /^(?:Selected )?(?:Deeper analysis )?4 Neon(?: New)?$/;
+    const named = menu.getByRole("menuitem", {name:exactName})
+      .or(menu.getByRole("menuitemradio", {name:exactName}))
+      .or(menu.getByRole("option", {name:exactName}));
+    const option = options.and(named);
+    exactOption = option;
+    await option.waitFor({ state:"visible", timeout:5_000 });
+    optionCount = await option.count();
+    if (optionCount !== 1 || await identity.count() !== 1 || await picker.getAttribute("aria-controls") !== id) throw Error();
+    return {option, options};
   } catch {
-    throw new GeminiModelSelectionError("The Gemini mode picker did not expose one exact 4 Neon option.");
+    if (ownerIdentity) menuCount = await ownerIdentity.count().catch(() => -1);
+    if (exactOption) optionCount = await exactOption.count().catch(() => -1);
+    throw new GeminiModelSelectionError("Could not open the Gemini mode picker or verify one exact 4 Neon option" +
+      " (stage=" + stage + ", menuIds=" + menuCount + ", exactOptions=" + optionCount + ").");
   }
-  return { option, options };
 }
 
 async function hasExactGeminiSelection(page: Page, { option, options }: Awaited<ReturnType<typeof openGeminiModePicker>>) {

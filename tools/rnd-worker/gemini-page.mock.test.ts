@@ -38,6 +38,8 @@ async function mount(page: Page, fixture: Fixture = {}) {
       const picker = document.createElement("button");
       picker.textContent = current === "4 Neon" ? "Neon" : "Flash";
       picker.setAttribute("aria-label", "Open mode picker, currently " + picker.textContent);
+      picker.setAttribute("aria-controls","fixture-mode-menu");
+      picker.setAttribute("aria-expanded",String(open));
       picker.onclick = () => {
         open = !open;
         if (open) document.body.dataset.opens = String(Number(document.body.dataset.opens) + 1);
@@ -47,6 +49,7 @@ async function mount(page: Page, fixture: Fixture = {}) {
       if (!open) return;
 
       const menu = document.createElement("gem-menu");
+      menu.id="fixture-mode-menu";
       menu.setAttribute("role", "menu");
       const names = config.missing ? ["Flash", "4 Neon Preview", "3x1 Pro"] : ["Flash", "4 Neon"];
       for (const name of names) {
@@ -56,7 +59,7 @@ async function mount(page: Page, fixture: Fixture = {}) {
         const title = document.createElement("span");
         title.textContent = name;
         row.append(title);
-        if (config.description) row.append(document.createTextNode(" For more complex tasks"));
+        if (config.description && name === "4 Neon") row.prepend(document.createTextNode("Deeper analysis "));
         if (config.markSelected !== false && document.body.dataset.revoke !== "true") {
           row.setAttribute(config.description ? "aria-selected" : "aria-checked",
             String(current === name || Boolean(config.conflicting)));
@@ -477,6 +480,34 @@ async function main() {
     await mount(page, { initial: "4 Neon" });
     await selectGemini4Neon(page);
     assert.deepEqual(await counters(page), { clicks: 0, opens: 1, menuVisible: false });
+
+    // Simulate the composer replacing its picker after attachment, already expanded.
+    await mount(page, {initial:"4 Neon"});
+    await page.getByRole("button",{name:/Open mode picker/}).click();
+    await page.evaluate(() => {
+      const unrelated=document.createElement("div");
+      unrelated.innerHTML='<section role="menu"><span role="menuitemradio" aria-checked="true">4 Neon</span></section>';
+      document.body.append(unrelated);
+    });
+    await verifyGemini4Neon(page);
+    assert.equal((await counters(page)).opens,1);
+    for (const variant of ["missing","multiple","duplicate","other","variant-label"]) {
+      await mount(page,{initial:"4 Neon"});
+      await page.getByRole("button",{name:/Open mode picker/}).click();
+      await page.evaluate(mode=>{
+        const button=document.querySelector("main button")!;
+        if(mode==="missing") button.removeAttribute("aria-controls");
+        if(mode==="multiple") button.setAttribute("aria-controls","fixture-mode-menu other-menu");
+        if(mode==="duplicate") {
+          const d=document.createElement("div");d.id="fixture-mode-menu";d.hidden=true;button.after(d);
+        }
+        if(mode==="other") button.setAttribute("aria-controls","unrelated-private-id");
+        if(mode==="variant-label") document.querySelector('[aria-checked="true"]')?.setAttribute("aria-label","4 Neon Preview");
+      },variant);
+      await assert.rejects(verifyGemini4Neon(page),e=>e instanceof GeminiModelSelectionError &&
+        e.message.includes("stage=") && !e.message.includes("private-id"));
+      assert.equal((await counters(page)).clicks,0);
+    }
 
     await mount(page, { clickOutcome: "Flash" });
     await assert.rejects(selectGemini4Neon(page), /unambiguous selected state/);

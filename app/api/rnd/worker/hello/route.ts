@@ -28,6 +28,6 @@ export async function GET(request: Request) {
     serverTime: new Date().toISOString(),
     scope: scope.kind,
     allowedJobCount: scope.kind === "isolated" ? scope.jobIds.length : null,
-    ...(process.env.VERCEL_GIT_COMMIT_REF==="rnd/isolated-italian-bob-pilot" ? {pilotJobId:"rnd-italian-bob-pilot-20261206-001",pilotMaxAttempts:1,pilotDatabase:"dmh_rnd",pilotQaPolicy:"independent-qa-review-v1"} : {}),
+    ...(process.env.VERCEL_GIT_COMMIT_REF==="rnd/isolated-italian-bob-pilot" && scope.kind==="isolated" ? {pilotJobId:scope.jobIds[0],pilotMaxAttempts:1,pilotDatabase:"dmh_rnd",pilotQaPolicy:"independent-qa-review-v1"} : {}),
   });
 }

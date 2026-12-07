@@ -1,6 +1,8 @@
 import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import { transform } from "esbuild";
+import * as pilotContract from "../lib/rnd/pilot-contract.local";
+import * as transportContract from "../lib/rnd/transport-contract";
 import * as retryPolicy from "../lib/rnd/retry-policy";
 import * as workerJobScope from "../lib/rnd/worker-job-scope";
 
@@ -27,6 +29,8 @@ async function main() {
     "next/server": { NextResponse: { json: (value: unknown, init?: ResponseInit) => Response.json(value, init) } },
     "node:crypto": { randomUUID: () => "worker-fixture" },
     "@/lib/prisma": { prisma },
+    "@/lib/rnd/pilot-contract.local": pilotContract,
+    "@/lib/rnd/transport-contract": transportContract,
     "@/lib/rnd/retry-policy": retryPolicy,
     "@/lib/rnd/worker-job-scope": workerJobScope,
     "@/lib/rnd/artifact-checksums": { readPriorRndArtifactChecksums: async () => [] },

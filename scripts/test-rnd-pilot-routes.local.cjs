@@ -18,6 +18,7 @@ test("Pilot route integration with offline Prisma and Blob fixtures",async t=>{
   }};
   let oidcAvailable=true, corruptRead=false, blobWrites=0, blobReads=0;
   const objects=new Map([[sourceKey,fixtureSource]]);
+  let privateOrphan=false;
   const mocks={
     "node:crypto":mockCrypto,
     "@/lib/prisma":{get prisma(){return db}},
@@ -31,6 +32,7 @@ test("Pilot route integration with offline Prisma and Blob fixtures",async t=>{
     "@/lib/rnd/prompt":{},
     "@vercel/oidc":{getVercelOidcToken:async()=>{if(!oidcAvailable)throw Error("OIDC unavailable");return "fixture-only-oidc";}},
     "@vercel/blob":{
+      list:async(opts)=>({blobs:privateOrphan?[{}]:[],hasMore:false}),
       get:async(key,opts)=>{assert.equal(opts.storeId,"store_ErwFOk17AEWS4n1e");assert.equal(opts.oidcToken,"fixture-only-oidc");assert.equal(opts.access,"private");assert.equal(opts.useCache,false);assert.equal(opts.token,undefined);blobReads++;
         const bytes=objects.get(key);return bytes?{statusCode:200,blob:{pathname:key,size:bytes.length},stream:new Response(corruptRead?Buffer.alloc(bytes.length,0):bytes).body}:null;},
       put:async(key,bytes,opts)=>{assert.equal(opts.storeId,"store_ErwFOk17AEWS4n1e");assert.equal(opts.oidcToken,"fixture-only-oidc");assert.equal(opts.access,"private");assert.equal(opts.token,undefined);blobWrites++;objects.set(key,Buffer.from(bytes));return {url:"https://fixture.invalid/"+key};}
@@ -55,28 +57,30 @@ test("Pilot route integration with offline Prisma and Blob fixtures",async t=>{
   const source={id:c.pilotSourceId,kind:"SOURCE",immutable:true,checksum:expectedChecksum,fileSize:c.pilotSourceSize,storageKey:sourceKey,mimeType:"image/jpeg",blobUrl:"https://fixture.invalid/source",width:1856,height:2304};
   function jobWithRelations(st,id){const j=st.jobs.find(r=>r.id===id);if(!j)return null;const target=st.targets.find(x=>x.id===j.targetId);return {...j,attempts:st.attempts.filter(a=>a.jobId===id).map(a=>({...a,artifact:st.assets.find(x=>x.id===a.artifactId)??null})),target:target?{...target,sourceAsset:source,campaign:st.campaigns.find(x=>x.id===target.campaignId)}:null}}
   function attemptWithArtifact(st,where){const a=st.attempts.find(a=>where.id?a.id===where.id:a.jobId===where.jobId_attemptNumber?.jobId&&a.attemptNumber===where.jobId_attemptNumber?.attemptNumber);return a?{...a,artifact:st.assets.find(x=>x.id===a.artifactId)??null}:null}
+  let txTail=Promise.resolve();
   const db={
     rnDAttempt:{findUnique:async({where})=>attemptWithArtifact(state,where)},
     hairstyle:{findMany:async()=>state.styles},
     rnDJob:{findUnique:async({where})=>jobWithRelations(state,where.id),updateMany:async({where,data})=>{const j=state.jobs.find(x=>x.id===where.id);if(!j||j.status!==where.status||j.leaseOwner!==where.leaseOwner||j.startedAt?.getTime()!==where.startedAt?.getTime())return {count:0};Object.assign(j,data);return {count:1}}},
     rnDAsset:{findUnique:async({where})=>where.id===source.id?source:null},
     $queryRaw:async()=>[{database_name:"dmh_rnd",role_name:identity}],
-    $transaction:async fn=>{
+    $transaction:fn=>{const run=txTail.then(()=>transaction(fn));txTail=run.catch(()=>{});return run;}
+  };
+  async function transaction(fn){
       txCalls++;const next=structuredClone(state);
       const tx={
         $queryRaw:async(strings,...args)=>{if(args.length===0){const sql=strings.join("");if(sql.includes("draftmyhair-rnd-italian-bob-pilot")){assert.match(sql,/SELECT true AS locked FROM pg_advisory_xact_lock/);return [{locked:true}]}assert.match(sql,/WITH lock AS .*pg_advisory_xact_lock.*SELECT 1 AS locked FROM lock/);return [{locked:1}]}if(args.length!==6)return [];const [id,owner,started,count,aid,number]=args;const job=next.jobs.find(j=>j.id===id);const a=next.attempts.find(a=>a.id===aid&&a.jobId===id&&a.attemptNumber===number);return job&&a&&job.status==="PROCESSING"&&job.leaseOwner===owner&&job.startedAt.getTime()===started.getTime()&&job.leaseExpiresAt>new Date()&&job.attemptCount===count?[{id}]:[]},
         user:{findFirst:async()=>admin?{id:"fixture-admin"}:null},
         hairstyle:{findMany:async()=>next.styles,createMany:async({data})=>{next.styles.push(...structuredClone(data));return {count:data.length}},findUnique:async({where})=>next.styles.find(r=>r.promptKey===where.promptKey)??null},
-        rnDAsset:{findUnique:async({where})=>where.id===source.id?source:null,create:async({data})=>{const a={id:"generated-fixture",...data};next.assets.push(a);return a}},
+        rnDAsset:{findFirst:async({where})=>next.assets.find(a=>where.OR.some(w=>a.storageKey.startsWith(w.storageKey.startsWith)))??null,findUnique:async({where})=>where.id===source.id?source:null,create:async({data})=>{const a={id:"generated-fixture",...data};next.assets.push(a);return a}},
         rnDCampaign:{create:async({data})=>{next.campaigns.push(data);return data}},
         rnDTarget:{create:async({data})=>{next.targets.push(data);return data},update:async({where,data})=>Object.assign(next.targets.find(x=>x.id===where.id),data)},
-        rnDAttempt:{findUnique:async({where})=>attemptWithArtifact(next,where),create:async({data})=>{const a={id:"fixture-reservation",artifactId:null,generationStartedAt:null,errorCode:null,...data};next.attempts.push(a);return a},updateMany:async({where,data})=>{const a=next.attempts.find(a=>a.id===where.id);if(!a||Object.entries(where).some(([k,v])=>a[k]!==v))return {count:0};Object.assign(a,data);return {count:1}},update:async({where,data})=>Object.assign(next.attempts.find(a=>a.id===where.id),data)},
-        rnDJob:{findUnique:async({where})=>jobWithRelations(next,where.id),findMany:async({where})=>{assert.equal(where.id,c.pilotJobId);return []},findFirst:async({where})=>{assert.equal(where.id,c.pilotJobId);const j=next.jobs.find(x=>x.id===where.id&&x.status===where.status);return j?{...j}:null},updateMany:async({where,data})=>{assert.equal(where.id,c.pilotJobId);const j=next.jobs.find(x=>x.id===where.id);if(!j||j.status!==where.status||j.attemptCount!==where.attemptCount||(j.startedAt?.getTime()??null)!==(where.startedAt?.getTime()??null))return {count:0};Object.assign(j,data);return {count:1}},
-          create:async({data})=>{if(failCreate)throw Error("simulated final insert failure");const j={attemptCount:0,infrastructureRetryCount:0,leaseOwner:null,startedAt:null,...data};next.jobs.push(j);return j}}
+        rnDAttempt:{findUnique:async({where})=>attemptWithArtifact(next,where),create:async({data})=>{const a={id:"fixture-reservation",artifactId:null,generationStartedAt:null,generationCompletedAt:null,errorCode:null,...data};next.attempts.push(a);return a},updateMany:async({where,data})=>{const a=next.attempts.find(a=>a.id===where.id);if(!a||Object.entries(where).some(([k,v])=>a[k]!==v))return {count:0};Object.assign(a,data);return {count:1}},update:async({where,data})=>Object.assign(next.attempts.find(a=>a.id===where.id),data)},
+        rnDJob:{findUnique:async({where})=>jobWithRelations(next,where.id),findMany:async({where})=>{assert.equal(where.id,c.scopedPilotJobId());return []},findFirst:async({where})=>{assert.equal(where.id,c.scopedPilotJobId());const j=next.jobs.find(x=>x.id===where.id&&x.status===where.status);return j?{...j}:null},updateMany:async({where,data})=>{assert.equal(where.id,c.scopedPilotJobId());const j=next.jobs.find(x=>x.id===where.id);if(!j||j.status!==where.status||j.attemptCount!==where.attemptCount||(j.startedAt?.getTime()??null)!==(where.startedAt?.getTime()??null))return {count:0};Object.assign(j,data);return {count:1}},
+          create:async({data})=>{if(next.jobs.some(j=>j.id===data.id))throw Error("fixture unique constraint");if(failCreate)throw Error("simulated final insert failure");const j={attemptCount:0,infrastructureRetryCount:0,leaseOwner:null,leaseExpiresAt:null,startedAt:null,...data};next.jobs.push(j);return j}}
       };
       const result=await fn(tx);state=next;return result;
-    }
-  };
+  }
   const stage=(bytes=fixtureSource,rows=snapshot)=>p.stagePilot(db,"fixture-admin",bytes,rows);
   await t.test("exact separate branch, one ID, one attempt, no generation on stage",()=>{
     assert.equal(c.pilotScopeExact(),true);assert.equal(c.pilotExecutionAllowed(),false);
@@ -215,6 +219,63 @@ test("Pilot route integration with offline Prisma and Blob fixtures",async t=>{
     assert.equal((await r("other")).status,400);
     corruptRead=true;assert.equal((await r("artifact")).status,409);corruptRead=false;
     assert.deepEqual(state,before);
+  });
+
+  await t.test("incident-bound recovery with serialized offline route transactions",async t=>{
+    Object.assign(process.env,env,{RND_PILOT_STAGE_ENABLED:"0",RND_PILOT_WORKER_ENABLED:"0",RND_PILOT_SOURCE_CONFIRMED:"0",RND_PILOT_GENERATION_ENABLED:"0",RND_WORKER_ISOLATED_JOB_ID:c.recoveryJobId});
+    const original=state.jobs.find(j=>j.id===c.pilotJobId);
+    Object.assign(original,{status:"QUEUED",startedAt:new Date("2026-12-07T06:43:05.147Z"),leaseOwner:null,leaseExpiresAt:null,attemptCount:0,infrastructureRetryCount:1});
+    Object.assign(state.targets[0],{currentJobId:c.pilotJobId,status:"QUEUED"});
+    const incident="cmxcwls440002mu02yvob80c5";
+    const evidence={id:incident,jobId:c.pilotJobId,attemptNumber:1,prompt:original.currentPrompt,promptRevision:"reserved-v2",verdict:"REFINE",
+      submittedAt:null,generationStartedAt:null,generationCompletedAt:null,errorCode:null,errorMessage:null,artifactId:null,qaJson:null,overallScore:null,aiGatePassed:null,publicationTierPassed:null};
+    state.attempts=[structuredClone(evidence)];state.assets=[];
+    const token="ae".repeat(32), digest=crypto.createHash("sha256").update(token).digest("hex");
+    const headers={"x-rnd-recovery-token":token};
+    const authorize=()=>m.pilot.POST(req("POST",{purpose:"AUTHORIZE_SINGLE_PRE_SUBMISSION_RECOVERY",incident,digest}));
+    const claim=()=>m.claim.POST(req("POST",undefined,headers));
+    await t.test("unauthorized or ambiguous incident, either lease and orphaned artifact refuse issuance",async()=>{
+      admin=false;assert.equal((await authorize()).status,401);admin=true;
+      for(const [row,key,val] of [[original,"leaseOwner","other"],[original,"leaseExpiresAt",new Date(0)],
+        [state.attempts[0],"errorCode","RND_SUBMISSION_UNCERTAIN"],[state.attempts[0],"submittedAt",new Date()],
+        [state.attempts[0],"generationStartedAt",new Date()],[state.attempts[0],"artifactId","unexpected"]]){
+        row[key]=val;assert.equal((await authorize()).status,409);row[key]=null;
+      }
+      privateOrphan=true;assert.equal((await authorize()).status,409);privateOrphan=false;
+    });
+    await t.test("duplicate simultaneous authorizations admit one successor",async()=>{
+      assert.deepEqual((await Promise.all([authorize(),authorize()])).map(r=>r.status).sort(),[201,409]);
+    });
+    Object.assign(process.env,{RND_PILOT_SOURCE_CONFIRMED:"1",RND_PILOT_WORKER_ENABLED:"1",RND_PILOT_GENERATION_ENABLED:"1"});
+    await t.test("wrong capability, concurrent claims and expired-lease replay",async()=>{
+      assert.equal((await m.claim.POST(req())).status,403);
+      assert.equal((await m.claim.POST(req("POST",undefined,{"x-rnd-recovery-token":"ab".repeat(32)}))).status,403);
+      const jobs=await Promise.all((await Promise.all([claim(),claim()])).map(r=>r.json()));
+      assert.equal(jobs.filter(j=>j.job?.id===c.recoveryJobId).length,1);
+      assert.equal(state.attempts.filter(a=>a.jobId===c.recoveryJobId).length,1);
+      const j=state.jobs.find(j=>j.id===c.recoveryJobId);j.leaseExpiresAt=new Date(0);
+      assert.equal((await claim()).status,409);
+    });
+    const phase=(j,step,gen=j.startedAt.toISOString())=>m.submission.POST(req("POST",{jobId:j.id,attemptNumber:1,claimGeneration:gen,phase:step},headers));
+    await t.test("begin checks the incident again and consumes the only submission intent",async()=>{
+      const j=state.jobs.find(j=>j.id===c.recoveryJobId);
+      assert.equal((await phase(j,"begin")).status,409);
+      state.jobs.find(x=>x.id===j.id).leaseExpiresAt=new Date(Date.now()+60000);
+      assert.equal((await phase(j,"begin",new Date(0).toISOString())).status,409);
+      state.attempts[0].errorCode="RND_SUBMISSION_UNCERTAIN";assert.equal((await phase(j,"begin")).status,409);state.attempts[0].errorCode=null;
+      assert.deepEqual((await Promise.all([phase(j,"begin"),phase(j,"begin")])).map(r=>r.status).sort(),[200,409]);
+      assert.equal((await phase(j,"quota_blocked")).status,409);
+      assert.equal((await phase(j,"submitted")).status,200);
+      assert.equal((await phase(j,"begin")).status,409);
+      assert.deepEqual(state.attempts[0],evidence);
+    });
+    await t.test("locked human review selects successor attempt one and keeps original evidence",async()=>{
+      Object.assign(process.env,{RND_PILOT_WORKER_ENABLED:"0",RND_PILOT_GENERATION_ENABLED:"0"});
+      const j=state.jobs.find(j=>j.id===c.recoveryJobId);j.status="HUMAN_APPROVAL";j.attemptCount=1;
+      const review=await m.pilot.GET(req("GET",undefined,{},"?review=1"));assert.equal(review.status,200);
+      const body=await review.json();assert.equal(body.jobId,c.recoveryJobId);assert.equal(body.originalAttemptId,incident);assert.notEqual(body.attemptId,incident);assert.equal(body.publicationAllowed,false);
+      assert.deepEqual(state.attempts[0],evidence);
+    });
   });
 
 });
